@@ -1,0 +1,64 @@
+%global debug_package %{nil}
+
+Name:           drivecrawl
+Version:        3.0.0
+Release:        1%{?dist}
+Summary:        Native GNOME GTK4 + Libadwaita media drive catalog, deduplicator, and rclone sync tool
+
+License:        MIT
+URL:            https://github.com/austin12363/Drive-Crawler
+Source0:        %{name}-%{version}.tar.gz
+
+BuildRequires:  cargo
+BuildRequires:  rust
+BuildRequires:  gcc
+BuildRequires:  pkgconf-pkg-config
+BuildRequires:  gtk4-devel
+BuildRequires:  libadwaita-devel
+BuildRequires:  sqlite-devel
+
+Requires:       gtk4
+Requires:       libadwaita
+Requires:       adwaita-icon-theme
+Requires:       sqlite-libs
+Requires:       util-linux
+Requires:       rclone
+
+%description
+DriveCrawl indexes external and internal hard drives into an offline SQLite FTS5
+catalog, detects exact duplicates and Smart TV/Movie media duplicates (S01E01,
+Movies + Year) across drives, tracks missing TV series episodes, performs
+deduplicated Copy-Unique syncs, verifies file identity with BLAKE3, and provides
+an rclone cloud transfer queue with cross-drive duplicate awareness inside a
+native GNOME (GTK4 + Libadwaita) interface and CLI.
+
+%prep
+%autosetup -n %{name}-%{version}
+
+%build
+if [ "${CARGO_NET_OFFLINE:-0}" = "1" ]; then
+    cargo build --release --locked --offline
+else
+    cargo build --release --locked
+fi
+
+%install
+BIN_DIR="${CARGO_TARGET_DIR:-target}/release"
+install -Dpm 0755 "${BIN_DIR}/drivecrawl" %{buildroot}%{_bindir}/drivecrawl
+install -Dpm 0644 packaging/drivecrawl.desktop %{buildroot}%{_datadir}/applications/drivecrawl.desktop
+install -Dpm 0644 packaging/drivecrawl.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/drivecrawl.svg
+install -Dpm 0644 packaging/drivecrawl-symbolic.svg %{buildroot}%{_datadir}/icons/hicolor/symbolic/apps/drivecrawl-symbolic.svg
+
+%files
+%license LICENSE
+%doc README.md
+%{_bindir}/drivecrawl
+%{_datadir}/applications/drivecrawl.desktop
+%{_datadir}/icons/hicolor/scalable/apps/drivecrawl.svg
+%{_datadir}/icons/hicolor/symbolic/apps/drivecrawl-symbolic.svg
+
+%changelog
+* Wed Dec 16 2026 DriveCrawl Maintainers <maintainers@drivecrawl.invalid> - 3.0.0-1
+- Rewrite DriveCrawl in 100%% pure Rust (GTK4 + Libadwaita + FTS5 + BLAKE3 + Rayon)
+- Add TV Series & Missing Episode Library, Deduplicated Copy-Unique Sync, and Storage Analytics
+- Build native stripped x86_64 RPM package

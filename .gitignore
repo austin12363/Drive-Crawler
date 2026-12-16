@@ -1,0 +1,16 @@
+# Rust build & packaging outputs
+/target/
+/dist/
+**/*.rs.bk
+
+# Local databases & runtime outputs
+*.db
+*.db-wal
+*.db-shm
+quarantine/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

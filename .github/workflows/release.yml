@@ -1,0 +1,69 @@
+name: GitHub Release (RPM + Linux x86_64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:43
+    steps:
+      - name: Install Rust, GTK4, Libadwaita, and RPM build dependencies
+        run: |
+          dnf install -y \
+            cargo \
+            rust \
+            gcc \
+            pkgconf-pkg-config \
+            gtk4-devel \
+            libadwaita-devel \
+            sqlite-devel \
+            rpm-build \
+            rsync \
+            tar \
+            gzip
+
+      - uses: actions/checkout@v4
+
+      - name: Run Rust release test suite
+        run: cargo test --release --locked
+
+      - name: Build native x86_64 Fedora RPM & SRPM
+        run: bash scripts/build-rpm.sh
+
+      - name: Package portable Linux x86_64 binary archive and SHA256SUMS
+        run: |
+          TAG="${GITHUB_REF_NAME:-v3.0.0}"
+          STAGE="/tmp/drivecrawl-${TAG}-linux-x86_64"
+          rm -rf "${STAGE}"
+          mkdir -p "${STAGE}/icons" dist
+          BIN_PATH="/tmp/drivecrawl-target/release/drivecrawl"
+          if [ ! -x "${BIN_PATH}" ]; then
+            cargo build --release --locked
+            BIN_PATH="target/release/drivecrawl"
+          fi
+          install -m 0755 "${BIN_PATH}" "${STAGE}/drivecrawl"
+          install -m 0644 packaging/drivecrawl.desktop "${STAGE}/drivecrawl.desktop"
+          install -m 0644 packaging/drivecrawl.svg "${STAGE}/icons/drivecrawl.svg"
+          install -m 0644 packaging/drivecrawl-symbolic.svg "${STAGE}/icons/drivecrawl-symbolic.svg"
+          install -m 0644 README.md LICENSE "${STAGE}/"
+          tar -C /tmp -czf "dist/drivecrawl-${TAG}-linux-x86_64.tar.gz" "drivecrawl-${TAG}-linux-x86_64"
+          (cd dist && sha256sum *.rpm *.tar.gz > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.x86_64.rpm
+            dist/*.src.rpm
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

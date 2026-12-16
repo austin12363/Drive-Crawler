@@ -1,0 +1,581 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+use tempfile::TempDir;
+
+use drivecrawl::actions::{
+    cleanup_file, compute_blake3, compute_quick_fingerprint, find_companion_subtitles,
+    verify_pair_hashes,
+};
+use drivecrawl::checker::check_path_against_catalog;
+use drivecrawl::crawler::crawl_path;
+use drivecrawl::db::CatalogDB;
+use drivecrawl::exporter::{
+    export_check_report, export_duplicate_groups, export_file_rows, export_series_library_json,
+};
+use drivecrawl::media_parser::{classify_category, parse_media};
+use drivecrawl::models::{FileRecord, FileStatus, MatchKind, MediaInfo, ScanOptions};
+use drivecrawl::rclone::{
+    annotate_remote_entries, parse_lsjson_entries, parse_rclone_json_log_line,
+    parse_remotes_output,
+};
+use drivecrawl::sync::sync_unique_files;
+
+fn make_file(path: &Path, content: &[u8]) {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).unwrap();
+    }
+    let mut f = File::create(path).unwrap();
+    f.write_all(content).unwrap();
+}
+
+#[test]
+fn test_media_parser_tv_movie_quality_and_subtitle_isolation() {
+    let ep = parse_media(
+        "Breaking.Bad.S01E02.1080p.BluRay.x265.mkv",
+        "TV/Breaking Bad/Season 1",
+        "video",
+    );
+    assert_eq!(ep.media_type, "tv");
+    assert_eq!(ep.season, Some(1));
+    assert_eq!(ep.episode, Some(2));
+    assert_eq!(ep.resolution.as_deref(), Some("1080p"));
+    assert_eq!(ep.codec.as_deref(), Some("x265"));
+    assert_eq!(ep.source.as_deref(), Some("BluRay"));
+    assert_eq!(ep.media_key.as_deref(), Some("tv:breaking bad:s01e02"));
+
+    // 1x03 format
+    let ep_x = parse_media("The.Office.2x05.720p.WEB-DL.mp4", "", "video");
+    assert_eq!(ep_x.media_type, "tv");
+    assert_eq!(ep_x.season, Some(2));
+    assert_eq!(ep_x.episode, Some(5));
+    assert_eq!(ep_x.resolution.as_deref(), Some("720p"));
+    assert_eq!(ep_x.source.as_deref(), Some("WEB-DL"));
+
+    // Multi-episode
+    let ep_multi = parse_media("Severance.S02E01E02.2160p.WEB-DL.mkv", "", "video");
+    assert_eq!(ep_multi.media_type, "tv");
+    assert_eq!(ep_multi.season, Some(2));
+    assert_eq!(ep_multi.episode, Some(1));
+    assert_eq!(ep_multi.episode_end, Some(2));
+    assert_eq!(ep_multi.resolution.as_deref(), Some("2160p"));
+
+    // Folder fallback: Show/Season 01/S01E01.mkv
+    let ep_folder = parse_media("S01E04.mkv", "Andor/Season 01", "video");
+    assert_eq!(ep_folder.media_type, "tv");
+    assert_eq!(ep_folder.media_key.as_deref(), Some("tv:andor:s01e04"));
+
+    // Episode-only inside Season folder
+    let ep_only = parse_media("03 - Pilot.mkv", "Fargo/Season 02", "video");
+    assert_eq!(ep_only.media_type, "tv");
+    assert_eq!(ep_only.season, Some(2));
+    assert_eq!(ep_only.episode, Some(3));
+    assert_eq!(ep_only.media_key.as_deref(), Some("tv:fargo:s02e03"));
+
+    // Movie with year in title
+    let mov = parse_media("Blade.Runner.2049.2017.2160p.BluRay.x265.mkv", "Movies", "video");
+    assert_eq!(mov.media_type, "movie");
+    assert_eq!(mov.year, Some(2017));
+    assert_eq!(mov.media_key.as_deref(), Some("movie:blade runner 2049:2017"));
+
+    // Subtitles NEVER produce a media_key (never collide with videos)
+    assert_eq!(classify_category("srt"), "subtitle");
+    let sub = parse_media("Breaking.Bad.S01E02.1080p.srt", "TV/Breaking Bad", "subtitle");
+    assert_eq!(sub.media_key, None);
+    let sub_ass = parse_media("Blade.Runner.2049.2017.ass", "", "subtitle");
+    assert_eq!(sub_ass.media_key, None);
+}
+
+#[test]
+fn test_crawler_exclusions_symlink_loop_dev_toggle_and_cancel() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    make_file(&root.join("Shows/Show.S01E01.mkv"), b"video-data");
+    make_file(&root.join("$RECYCLE.BIN/deleted.mkv"), b"junk");
+    make_file(&root.join(".Trash-1000/old.mkv"), b"junk");
+    make_file(&root.join("Shows/.DS_Store"), b"mac");
+    make_file(&root.join("Shows/Thumbs.db"), b"win");
+    make_file(&root.join("Repo/.git/config"), b"git");
+    make_file(&root.join(".hidden_file.txt"), b"hid");
+
+    // Symlink cycle must not hang or duplicate
+    let _ = symlink(root.join("Shows"), root.join("Shows/loop_back"));
+
+    let opts_keep_dev = ScanOptions {
+        skip_dev_hidden: false,
+        stay_on_filesystem: true,
+        extra_excludes: vec![],
+    };
+    let (files, _) = crawl_path::<fn(_)>(root, "TestDrive", &opts_keep_dev, None, None).unwrap();
+    let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+    assert!(names.contains(&"Show.S01E01.mkv"));
+    assert!(names.contains(&".hidden_file.txt"));
+    assert!(names.contains(&"config"));
+    assert!(!names.contains(&"deleted.mkv"));
+    assert!(!names.contains(&"old.mkv"));
+    assert!(!names.contains(&".DS_Store"));
+    assert!(!names.contains(&"Thumbs.db"));
+
+    // Skip dev/hidden excludes .git and dotfiles
+    let opts_skip_dev = ScanOptions {
+        skip_dev_hidden: true,
+        stay_on_filesystem: true,
+        extra_excludes: vec![],
+    };
+    let (files_clean, _) =
+        crawl_path::<fn(_)>(root, "TestDrive", &opts_skip_dev, None, None).unwrap();
+    let names_clean: Vec<&str> = files_clean.iter().map(|f| f.name.as_str()).collect();
+    assert!(names_clean.contains(&"Show.S01E01.mkv"));
+    assert!(!names_clean.contains(&".hidden_file.txt"));
+    assert!(!names_clean.contains(&"config"));
+
+    // Cancel flag stops crawl cleanly
+    let cancel = AtomicBool::new(true);
+    let (files_cancel, _) =
+        crawl_path::<fn(_)>(root, "TestDrive", &opts_keep_dev, None, Some(&cancel)).unwrap();
+    assert!(files_cancel.is_empty());
+}
+
+#[test]
+fn test_db_matching_fts5_library_missing_episodes_stats_and_uuid_remount() {
+    let tmp = TempDir::new().unwrap();
+    let db = CatalogDB::open(Some(&tmp.path().join("catalog.db"))).unwrap();
+
+    let drive_a_dir = tmp.path().join("driveA");
+    let drive_b_dir = tmp.path().join("driveB");
+
+    // Drive A: Breaking Bad S01E01 + S01E03 (gap E02!) + Inception + notes.txt + empty.bin
+    make_file(
+        &drive_a_dir.join("TV/Breaking Bad/Breaking.Bad.S01E01.1080p.WEB-DL.mkv"),
+        b"ep1-web",
+    );
+    make_file(
+        &drive_a_dir.join("TV/Breaking Bad/Breaking.Bad.S01E03.1080p.WEB-DL.mkv"),
+        b"ep3-web",
+    );
+    make_file(
+        &drive_a_dir.join("Movies/Inception (2010) 1080p.mkv"),
+        b"movie-data-here",
+    );
+    make_file(&drive_a_dir.join("Docs/Notes.TXT"), b"hello-world");
+    make_file(&drive_a_dir.join("Docs/empty.bin"), b"");
+
+    // Drive B: Smart media dupe of S01E01 (720p BluRay), exact CI dupe Notes.txt, unique S02E01, zero-byte empty.bin
+    make_file(
+        &drive_b_dir.join("Shows/Breaking.Bad.S01E01.720p.BluRay.x265.mkv"),
+        b"ep1-720p-smaller",
+    );
+    make_file(&drive_b_dir.join("Archive/notes.txt"), b"hello-world");
+    make_file(
+        &drive_b_dir.join("Shows/Severance.S02E01.2160p.mkv"),
+        b"sev-s2e1",
+    );
+    make_file(&drive_b_dir.join("Archive/empty.bin"), b"");
+
+    let opts = ScanOptions::new(false);
+    let (mut files_a, _) = crawl_path::<fn(_)>(
+        &drive_a_dir,
+        "MediaVault_A",
+        &opts,
+        None,
+        None,
+    )
+    .unwrap();
+    files_a.iter_mut().for_each(|f| {
+        if f.name == "Notes.TXT" {
+            f.content_hash = Some("cached-hash-preserve".to_string());
+        }
+    });
+    let drv_a = db
+        .save_scan(
+            "MediaVault_A",
+            &drive_a_dir.to_string_lossy(),
+            "UUID-AAAA-1111",
+            "ext4",
+            10_000_000,
+            5_000_000,
+            &files_a,
+            true,
+        )
+        .unwrap();
+
+    let (files_b, _) =
+        crawl_path::<fn(_)>(&drive_b_dir, "MediaVault_B", &opts, None, None).unwrap();
+    let _drv_b = db
+        .save_scan(
+            "MediaVault_B",
+            &drive_b_dir.to_string_lossy(),
+            "UUID-BBBB-2222",
+            "ntfs",
+            10_000_000,
+            5_000_000,
+            &files_b,
+            true,
+        )
+        .unwrap();
+
+    // FTS5 search for Severance
+    let found = db.query_files(
+        None, None, true, "Severance", None, "all", false, true, false, "name", false, 50, 0,
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].file.name, "Severance.S02E01.2160p.mkv");
+    assert_eq!(found[0].status, FileStatus::Unique);
+
+    // Duplicate groups: ignore 0-byte -> empty.bin NOT grouped; Notes.TXT IS exact dupe CI
+    let groups_ci = db.list_duplicate_groups("all", None, false, true, false, "");
+    assert!(groups_ci
+        .iter()
+        .any(|g| g.match_kind == MatchKind::Exact && g.title.eq_ignore_ascii_case("notes.txt")));
+    assert!(!groups_ci.iter().any(|g| g.title == "empty.bin"));
+    assert!(groups_ci
+        .iter()
+        .any(|g| g.match_kind == MatchKind::Media && g.group_key == "tv:breaking bad:s01e01"));
+
+    // Case-sensitive disables Notes.TXT == notes.txt
+    let groups_cs = db.list_duplicate_groups("exact", None, true, true, false, "");
+    assert!(!groups_cs
+        .iter()
+        .any(|g| g.title.eq_ignore_ascii_case("notes.txt")));
+
+    // Including 0-byte groups empty.bin
+    let groups_zero = db.list_duplicate_groups("exact", None, false, false, false, "");
+    assert!(groups_zero.iter().any(|g| g.title == "empty.bin"));
+
+    // TV Series & Missing Episode Library detects missing E02 in Breaking Bad Season 1!
+    let series = db.get_tv_series_library();
+    let bb = series
+        .iter()
+        .find(|s| s.norm_title == "breaking bad")
+        .expect("Breaking Bad series found");
+    assert_eq!(bb.missing_count, 1);
+    assert_eq!(bb.duplicate_episodes, 1);
+    assert_eq!(bb.seasons[0].missing_episodes, vec![2]);
+
+    // Movies library
+    let movies = db.get_movies_library();
+    assert!(movies.iter().any(|m| m.media_key == "movie:inception:2010"));
+
+    // Storage stats
+    let stats = db.get_storage_stats();
+    assert_eq!(stats.drive_count, 2);
+    assert!(stats.total_files >= 7);
+    assert!(stats.tv_episodes >= 3);
+    assert_eq!(stats.movies, 1);
+
+    // UUID remount at different mount_point updates mount_point cleanly and preserves cached hash
+    let (mut rescan_a, _) =
+        crawl_path::<fn(_)>(&drive_a_dir, "MediaVault_A", &opts, None, None).unwrap();
+    for f in &mut rescan_a {
+        f.content_hash = None;
+    }
+    let remounted_a = db
+        .save_scan(
+            "MediaVault_A",
+            "/run/media/austin/MediaVault_A_NEW",
+            "UUID-AAAA-1111",
+            "ext4",
+            10_000_000,
+            5_000_000,
+            &rescan_a,
+            true,
+        )
+        .unwrap();
+    assert_eq!(remounted_a.id, drv_a.id);
+    assert_eq!(
+        remounted_a.mount_point,
+        "/run/media/austin/MediaVault_A_NEW"
+    );
+    let rec_notes = db
+        .get_file_by_rel_path(drv_a.id, "Docs/Notes.TXT")
+        .unwrap();
+    assert_eq!(
+        rec_notes.content_hash.as_deref(),
+        Some("cached-hash-preserve")
+    );
+}
+
+#[test]
+fn test_checker_and_deduplicated_sync() {
+    let tmp = TempDir::new().unwrap();
+    let db = CatalogDB::open(Some(&tmp.path().join("catalog.db"))).unwrap();
+
+    let catalog_src = tmp.path().join("cataloged");
+    make_file(&catalog_src.join("Show.S01E01.1080p.mkv"), b"show-e1-web");
+    make_file(&catalog_src.join("ExactCopy.bin"), b"1234567890");
+
+    let opts = ScanOptions::new(false);
+    let (cat_files, _) = crawl_path::<fn(_)>(&catalog_src, "ExistingDrive", &opts, None, None).unwrap();
+    db.save_scan(
+        "ExistingDrive",
+        &catalog_src.to_string_lossy(),
+        "",
+        "ext4",
+        1000,
+        500,
+        &cat_files,
+        false,
+    )
+    .unwrap();
+
+    let incoming = tmp.path().join("incoming_usb");
+    make_file(&incoming.join("Show.S01E01.720p.mkv"), b"show-e1-720"); // Smart media dupe
+    make_file(&incoming.join("exactcopy.bin"), b"1234567890"); // Exact CI dupe
+    make_file(&incoming.join("Sub/Show.S01E02.1080p.mkv"), b"show-e2-new"); // Unique!
+    make_file(&incoming.join("Readme.txt"), b"keep-me"); // Unique!
+
+    // Dry-run check does not add drive to catalog
+    let report = check_path_against_catalog::<fn(_)>(
+        &db,
+        &incoming,
+        Some("USB_Incoming"),
+        &opts,
+        false,
+        true,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.total_files(), 4);
+    assert_eq!(report.exact_count(), 1);
+    assert_eq!(report.media_count(), 1);
+    assert_eq!(report.unique_count(), 2);
+    assert_eq!(db.list_drives().len(), 1);
+
+    // Sync dry-run does not create destination files
+    let dest_dir = tmp.path().join("synced_vault");
+    let dry_sync = sync_unique_files::<fn(_)>(
+        &db,
+        &incoming,
+        &dest_dir,
+        &opts,
+        false,
+        true,
+        true,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(dry_sync.files_copied, 2);
+    assert_eq!(dry_sync.files_skipped_dupes, 2);
+    assert!(!dest_dir.join("Sub/Show.S01E02.1080p.mkv").exists());
+
+    // Real sync copies ONLY unique files
+    let real_sync = sync_unique_files::<fn(_)>(
+        &db,
+        &incoming,
+        &dest_dir,
+        &opts,
+        false,
+        true,
+        false,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(real_sync.files_copied, 2);
+    assert_eq!(real_sync.files_skipped_dupes, 2);
+    assert!(dest_dir.join("Sub/Show.S01E02.1080p.mkv").exists());
+    assert!(dest_dir.join("Readme.txt").exists());
+    assert!(!dest_dir.join("Show.S01E01.720p.mkv").exists());
+    assert!(!dest_dir.join("exactcopy.bin").exists());
+}
+
+#[test]
+fn test_actions_blake3_quarantine_delete_and_exporters() {
+    let tmp = TempDir::new().unwrap();
+    let db = CatalogDB::open(Some(&tmp.path().join("catalog.db"))).unwrap();
+    let drive_dir = tmp.path().join("drv");
+    let vid = drive_dir.join("Movies/Dune.2021.1080p.mkv");
+    let sub = drive_dir.join("Movies/Dune.2021.1080p.en.srt");
+    let clone = drive_dir.join("Backup/Dune.copy.mkv");
+    let diff = drive_dir.join("Backup/Other.mkv");
+
+    let big_payload = vec![b'A'; 262_144];
+    make_file(&vid, &big_payload);
+    make_file(&sub, b"1\n00:00:01,000 --> 00:00:02,000\nHi\n");
+    make_file(&clone, &big_payload);
+    make_file(&diff, &[b'B'; 262_144]);
+
+    let h1 = compute_blake3(&vid).unwrap();
+    let h2 = compute_blake3(&clone).unwrap();
+    assert_eq!(h1.len(), 64);
+    assert_eq!(h1, h2);
+    assert_eq!(
+        compute_quick_fingerprint(&vid).unwrap(),
+        compute_quick_fingerprint(&clone).unwrap()
+    );
+
+    let (files, _) =
+        crawl_path::<fn(_)>(&drive_dir, "TestDrv", &ScanOptions::new(false), None, None).unwrap();
+    let drv = db
+        .save_scan(
+            "TestDrv",
+            &drive_dir.to_string_lossy(),
+            "",
+            "ext4",
+            10_000_000,
+            5_000_000,
+            &files,
+            false,
+        )
+        .unwrap();
+
+    let mut rec_vid = db
+        .get_file_by_rel_path(drv.id, "Movies/Dune.2021.1080p.mkv")
+        .unwrap();
+    let mut rec_clone = db
+        .get_file_by_rel_path(drv.id, "Backup/Dune.copy.mkv")
+        .unwrap();
+    let mut rec_diff = db
+        .get_file_by_rel_path(drv.id, "Backup/Other.mkv")
+        .unwrap();
+
+    let (_, _, same) =
+        verify_pair_hashes(Some(&db), &mut rec_vid, &vid, &mut rec_clone, &clone).unwrap();
+    assert!(same);
+    let (_, _, same2) =
+        verify_pair_hashes(Some(&db), &mut rec_vid, &vid, &mut rec_diff, &diff).unwrap();
+    assert!(!same2);
+
+    // Companion subtitle discovery
+    let companions = find_companion_subtitles(&vid);
+    assert_eq!(companions.len(), 1);
+    assert_eq!(companions[0], sub);
+
+    // Quarantine moves video + companion subtitle cleanly & deletes catalog row
+    let q_dir = tmp.path().join("quarantine");
+    let q_res = cleanup_file(
+        Some(&db),
+        &rec_vid,
+        &drive_dir,
+        "quarantine",
+        Some(&q_dir),
+        true,
+    )
+    .unwrap();
+    assert_eq!(q_res.removed_paths.len(), 2);
+    assert!(!vid.exists());
+    assert!(!sub.exists());
+    assert!(q_dir.join("TestDrv/Movies/Dune.2021.1080p.mkv").exists());
+    assert!(db
+        .get_file_by_rel_path(drv.id, "Movies/Dune.2021.1080p.mkv")
+        .is_none());
+
+    // Permanent delete removes clone
+    let d_res =
+        cleanup_file(Some(&db), &rec_clone, &drive_dir, "delete", None, false).unwrap();
+    assert_eq!(d_res.removed_paths.len(), 1);
+    assert!(!clone.exists());
+
+    // Exporters (CSV + JSON)
+    let rows = db.query_files(
+        None, None, true, "", None, "all", false, true, false, "name", false, 100, 0,
+    );
+    let csv_out = tmp.path().join("catalog.csv");
+    let json_out = tmp.path().join("catalog.json");
+    export_file_rows(&rows, &csv_out, "Test").unwrap();
+    export_file_rows(&rows, &json_out, "Test").unwrap();
+    assert!(fs::metadata(&csv_out).unwrap().len() > 10);
+    assert!(fs::metadata(&json_out).unwrap().len() > 10);
+
+    let rep = check_path_against_catalog::<fn(_)>(
+        &db,
+        &drive_dir,
+        None,
+        &ScanOptions::new(false),
+        false,
+        true,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let rep_csv = tmp.path().join("check.csv");
+    export_check_report(&rep, &rep_csv).unwrap();
+    assert!(fs::metadata(&rep_csv).unwrap().len() > 10);
+
+    let dups = db.list_duplicate_groups("all", None, false, true, true, "");
+    let dup_json = tmp.path().join("dups.json");
+    export_duplicate_groups(&dups, &dup_json).unwrap();
+    assert!(fs::metadata(&dup_json).unwrap().len() > 10);
+
+    let lib_json = tmp.path().join("library.json");
+    export_series_library_json(&db.get_tv_series_library(), &lib_json).unwrap();
+    assert!(fs::metadata(&lib_json).unwrap().len() > 2);
+}
+
+#[test]
+fn test_rclone_parsing_and_cross_drive_annotation() {
+    let rems = parse_remotes_output("gdrive: drive\nseedbox: sftp\n");
+    assert_eq!(rems.len(), 2);
+    assert_eq!(rems[0].name, "gdrive");
+    assert_eq!(rems[0].remote_type, "drive");
+    assert_eq!(rems[1].name, "seedbox");
+
+    let tmp = TempDir::new().unwrap();
+    let db = CatalogDB::open(Some(&tmp.path().join("catalog.db"))).unwrap();
+    let local_drv = tmp.path().join("drv1");
+    make_file(&local_drv.join("Movie.2024.1080p.mkv"), b"exact-movie");
+    make_file(&local_drv.join("Show.S01E01.720p.mkv"), b"ep1-720p");
+
+    let (files, _) = crawl_path::<fn(_)>(
+        &local_drv,
+        "MediaVault1",
+        &ScanOptions::new(false),
+        None,
+        None,
+    )
+    .unwrap();
+    db.save_scan(
+        "MediaVault1",
+        &local_drv.to_string_lossy(),
+        "",
+        "ext4",
+        1000,
+        500,
+        &files,
+        false,
+    )
+    .unwrap();
+
+    let lsjson = r#"[
+        {"Path":"TV","Name":"TV","Size":-1,"MimeType":"inode/directory","ModTime":"2026-01-01T00:00:00Z","IsDir":true},
+        {"Path":"Movie.2024.1080p.mkv","Name":"Movie.2024.1080p.mkv","Size":11,"MimeType":"video/x-matroska","ModTime":"2026-01-01T00:00:00Z","IsDir":false},
+        {"Path":"Show.S01E01.1080p.mkv","Name":"Show.S01E01.1080p.mkv","Size":999,"MimeType":"video/x-matroska","ModTime":"2026-01-01T00:00:00Z","IsDir":false},
+        {"Path":"Show.S01E02.1080p.mkv","Name":"Show.S01E02.1080p.mkv","Size":888,"MimeType":"video/x-matroska","ModTime":"2026-01-01T00:00:00Z","IsDir":false}
+    ]"#;
+    let mut entries = parse_lsjson_entries("gdrive", "", lsjson).unwrap();
+    annotate_remote_entries(&db, &mut entries, false, true);
+
+    assert!(entries[0].is_dir);
+    let exact = entries.iter().find(|e| e.name == "Movie.2024.1080p.mkv").unwrap();
+    assert_eq!(exact.status, FileStatus::Exact);
+    let media = entries.iter().find(|e| e.name == "Show.S01E01.1080p.mkv").unwrap();
+    assert_eq!(media.status, FileStatus::Media);
+    let new_ep = entries.iter().find(|e| e.name == "Show.S01E02.1080p.mkv").unwrap();
+    assert_eq!(new_ep.status, FileStatus::Unique);
+
+    let log_line = r#"{"level":"notice","msg":"","stats":{"bytes":5242880,"totalBytes":10485760,"speed":1048576.0,"eta":5,"transferring":[{"name":"Show.S01E02.1080p.mkv"}]}}"#;
+    let prog = parse_rclone_json_log_line(log_line).unwrap();
+    assert_eq!(prog.bytes_done, 5242880);
+    assert!((prog.percent - 50.0).abs() < 0.01);
+    assert_eq!(prog.eta_seconds, Some(5));
+    assert_eq!(prog.current_file, "Show.S01E02.1080p.mkv");
+}
+
+#[allow(dead_code)]
+fn _unused_media_info_check() -> MediaInfo {
+    MediaInfo::default()
+}
+#[allow(dead_code)]
+fn _unused_file_rec_check(f: FileRecord) -> FileRecord {
+    f
+}

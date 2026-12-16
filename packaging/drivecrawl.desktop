@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=DriveCrawl
+GenericName=Hard Drive Duplicate Finder
+Comment=Catalog external hard drives and find duplicate TV shows, movies, and files
+Exec=drivecrawl
+Icon=drivecrawl
+Terminal=false
+Categories=Utility;System;FileTools;GTK;
+Keywords=drive;harddrive;duplicate;media;tv;movies;catalog;rclone;gnome;
+StartupNotify=true
+StartupWMClass=io.github.drivecrawl

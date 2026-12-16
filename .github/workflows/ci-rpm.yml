@@ -1,0 +1,45 @@
+name: Rust Tests & Fedora RPM Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-and-rpm:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:43
+    steps:
+      - name: Install Rust, GTK4, Libadwaita, and RPM build dependencies
+        run: |
+          dnf install -y \
+            cargo \
+            rust \
+            gcc \
+            pkgconf-pkg-config \
+            gtk4-devel \
+            libadwaita-devel \
+            sqlite-devel \
+            rpm-build \
+            rsync
+
+      - uses: actions/checkout@v4
+
+      - name: Run Rust release test suite
+        run: cargo test --release --locked
+
+      - name: Build native x86_64 RPM package
+        run: bash scripts/build-rpm.sh
+
+      - name: Verify RPM metadata
+        run: |
+          rpm -qp --info dist/drivecrawl-3.0.0-*.rpm
+          rpm -qp --list dist/drivecrawl-3.0.0-*.rpm
+
+      - name: Upload RPM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: drivecrawl-rpm
+          path: dist/*.rpm
