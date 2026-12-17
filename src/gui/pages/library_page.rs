@@ -16,9 +16,10 @@ pub struct LibraryPage {
     mode_tv: gtk::ToggleButton,
     mode_movies: gtk::ToggleButton,
     missing_only_cb: gtk::CheckButton,
+    sidebar_toggle: gtk::ToggleButton,
     search_entry: gtk::SearchEntry,
     summary_lbl: gtk::Label,
-    tv_paned: gtk::Paned,
+    tv_split: adw::OverlaySplitView,
     tv_list: gtk::ListBox,
     tv_detail_box: gtk::Box,
     movies_scroll: gtk::ScrolledWindow,
@@ -29,40 +30,62 @@ pub struct LibraryPage {
 
 impl LibraryPage {
     pub fn new(db: CatalogDB) -> Self {
-        let widget = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        widget.set_margin_top(12);
-        widget.set_margin_bottom(12);
-        widget.set_margin_start(14);
-        widget.set_margin_end(14);
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        widget.set_margin_top(10);
+        widget.set_margin_bottom(10);
+        widget.set_margin_start(10);
+        widget.set_margin_end(10);
 
-        let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let mode_tv = gtk::ToggleButton::with_label("TV Series & Missing Episodes");
+        let top_controls = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .column_spacing(6)
+            .row_spacing(6)
+            .min_children_per_line(1)
+            .max_children_per_line(4)
+            .build();
+
+        let sidebar_toggle = gtk::ToggleButton::new();
+        sidebar_toggle.set_icon_name("sidebar-show-symbolic");
+        sidebar_toggle.set_tooltip_text(Some("Toggle TV Series Sidebar"));
+        sidebar_toggle.set_visible(false);
+        top_controls.append(&sidebar_toggle);
+
+        let mode_tv = gtk::ToggleButton::with_label("TV Series");
         mode_tv.add_css_class("dc-chip");
         mode_tv.set_active(true);
 
         let mode_movies = gtk::ToggleButton::with_label("Movies");
         mode_movies.add_css_class("dc-chip");
 
-        let missing_only_cb = gtk::CheckButton::with_label("Missing Episodes Only");
+        let missing_only_cb = gtk::CheckButton::with_label("Missing Only");
+        top_controls.append(&mode_tv);
+        top_controls.append(&mode_movies);
+        top_controls.append(&missing_only_cb);
+        widget.append(&top_controls);
+
         let search_entry = gtk::SearchEntry::new();
         search_entry.set_placeholder_text(Some("Filter TV show or movie title…"));
         search_entry.set_hexpand(true);
-
-        top_bar.append(&mode_tv);
-        top_bar.append(&mode_movies);
-        top_bar.append(&missing_only_cb);
-        top_bar.append(&search_entry);
-        widget.append(&top_bar);
+        widget.append(&search_entry);
 
         let summary_lbl = gtk::Label::new(None);
         summary_lbl.set_xalign(0.0);
+        summary_lbl.set_wrap(true);
         summary_lbl.add_css_class("dim-label");
         widget.append(&summary_lbl);
 
-        // TV Split Paned
-        let tv_paned = gtk::Paned::new(gtk::Orientation::Horizontal);
-        tv_paned.set_vexpand(true);
-        tv_paned.set_position(340);
+        // Adaptive TV Split View
+        let tv_split = adw::OverlaySplitView::builder()
+            .min_sidebar_width(220.0)
+            .max_sidebar_width(300.0)
+            .sidebar_width_fraction(0.32)
+            .build();
+        tv_split.set_vexpand(true);
+        tv_split
+            .bind_property("show-sidebar", &sidebar_toggle, "active")
+            .bidirectional()
+            .sync_create()
+            .build();
 
         let left_scroll = gtk::ScrolledWindow::new();
         left_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
@@ -70,20 +93,21 @@ impl LibraryPage {
         tv_list.add_css_class("boxed-list");
         tv_list.set_selection_mode(gtk::SelectionMode::Single);
         left_scroll.set_child(Some(&tv_list));
-        tv_paned.set_start_child(Some(&left_scroll));
+        tv_split.set_sidebar(Some(&left_scroll));
 
         let right_scroll = gtk::ScrolledWindow::new();
         right_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         let tv_detail_box = gtk::Box::new(gtk::Orientation::Vertical, 14);
         tv_detail_box.set_margin_top(6);
-        tv_detail_box.set_margin_start(14);
+        tv_detail_box.set_margin_start(8);
         tv_detail_box.set_margin_end(6);
         right_scroll.set_child(Some(&tv_detail_box));
-        tv_paned.set_end_child(Some(&right_scroll));
-        widget.append(&tv_paned);
+        tv_split.set_content(Some(&right_scroll));
+        widget.append(&tv_split);
 
         // Movies Scrolled List
         let movies_scroll = gtk::ScrolledWindow::new();
+        movies_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         movies_scroll.set_vexpand(true);
         movies_scroll.set_visible(false);
         let movies_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
@@ -99,9 +123,10 @@ impl LibraryPage {
             mode_tv,
             mode_movies,
             missing_only_cb,
+            sidebar_toggle,
             search_entry,
             summary_lbl,
-            tv_paned,
+            tv_split,
             tv_list,
             tv_detail_box,
             movies_scroll,
@@ -113,6 +138,12 @@ impl LibraryPage {
         page.connect_signals();
         page.refresh();
         page
+    }
+
+    pub fn set_compact(&self, compact: bool) {
+        self.tv_split.set_collapsed(compact);
+        self.sidebar_toggle
+            .set_visible(compact && self.mode_tv.is_active());
     }
 
     pub fn focus_search(&self) {
@@ -129,14 +160,16 @@ impl LibraryPage {
         let mode_tv_c = self.mode_tv.clone();
         let mode_movies_c = self.mode_movies.clone();
         let missing_cb_c = self.missing_only_cb.clone();
-        let tv_paned_c = self.tv_paned.clone();
+        let tv_split_c = self.tv_split.clone();
+        let stog_c = self.sidebar_toggle.clone();
         let mov_scroll_c = self.movies_scroll.clone();
 
         {
             let _mtv = mode_tv_c.clone();
             let mmov = mode_movies_c.clone();
             let mcb = missing_cb_c.clone();
-            let tvp = tv_paned_c.clone();
+            let tvp = tv_split_c.clone();
+            let stog = stog_c.clone();
             let msc = mov_scroll_c.clone();
             let db = self.db.clone();
             let sc = Rc::clone(&self.series_cache);
@@ -157,6 +190,7 @@ impl LibraryPage {
                 mmov.set_active(false);
                 mcb.set_visible(true);
                 tvp.set_visible(true);
+                stog.set_visible(tvp.is_collapsed());
                 msc.set_visible(false);
                 Self::render_current(
                     &db, true, mcb.is_active(), &se.text(), &sc, &mc, &tl, &td, &mb, &sl,
@@ -168,7 +202,8 @@ impl LibraryPage {
             let mtv = self.mode_tv.clone();
             let mmov = self.mode_movies.clone();
             let mcb = self.missing_only_cb.clone();
-            let tvp = self.tv_paned.clone();
+            let tvp = self.tv_split.clone();
+            let stog = self.sidebar_toggle.clone();
             let msc = self.movies_scroll.clone();
             let db = self.db.clone();
             let sc = Rc::clone(&self.series_cache);
@@ -189,6 +224,7 @@ impl LibraryPage {
                 mtv.set_active(false);
                 mcb.set_visible(false);
                 tvp.set_visible(false);
+                stog.set_visible(false);
                 msc.set_visible(true);
                 Self::render_current(
                     &db, false, mcb.is_active(), &se.text(), &sc, &mc, &tl, &td, &mb, &sl,
@@ -252,11 +288,15 @@ impl LibraryPage {
         {
             let sc = Rc::clone(&self.series_cache);
             let td = self.tv_detail_box.clone();
+            let tvp = self.tv_split.clone();
             self.tv_list.connect_row_selected(move |_, row| {
                 if let Some(r) = row {
                     let idx = r.index() as usize;
                     if let Some(series) = sc.borrow().get(idx) {
                         Self::render_series_detail(series, &td);
+                    }
+                    if tvp.is_collapsed() {
+                        tvp.set_show_sidebar(false);
                     }
                 }
             });
@@ -324,6 +364,8 @@ impl LibraryPage {
                         s.drives.join(", ")
                     ))
                     .build();
+                row.set_title_lines(1);
+                row.set_subtitle_lines(2);
                 row.add_prefix(&gtk::Image::from_icon_name("video-display-symbolic"));
                 if s.missing_count > 0 {
                     row.add_suffix(&make_status_pill(
@@ -425,11 +467,13 @@ impl LibraryPage {
             format_size(series.total_bytes)
         )));
         header.set_xalign(0.0);
+        header.set_wrap(true);
         header.add_css_class("title-2");
         container.append(&header);
 
         let drives_lbl = gtk::Label::new(Some(&format!("Drives: {}", series.drives.join(", "))));
         drives_lbl.set_xalign(0.0);
+        drives_lbl.set_wrap(true);
         drives_lbl.add_css_class("dim-label");
         container.append(&drives_lbl);
 

@@ -39,6 +39,10 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub screenshot_check_path: Option<PathBuf>,
 
+    /// Capture narrow mobile-sized GNOME screenshots (390x760) instead of desktop size.
+    #[arg(long, hide = true)]
+    pub screenshot_mobile: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -214,6 +218,7 @@ pub fn run_cli(cli: Cli) -> Result<i32> {
             Some(db_path),
             cli.screenshot_dir,
             cli.screenshot_check_path,
+            cli.screenshot_mobile,
         ));
     };
 

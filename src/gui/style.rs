@@ -43,7 +43,19 @@ pub const APP_CSS: &str = r#"
     background-color: @card_bg_color;
     border-radius: 12px;
     border: 1px solid alpha(@window_fg_color, 0.10);
-    padding: 12px 16px;
+    padding: 10px 12px;
+}
+
+.dc-mobile-nav-btn {
+    min-width: 0;
+    min-height: 0;
+    padding: 4px 2px;
+    border-radius: 8px;
+}
+
+.dc-mobile-nav-lbl {
+    font-size: 10px;
+    font-weight: 600;
 }
 
 .dc-kpi-title {

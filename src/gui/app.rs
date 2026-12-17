@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -40,6 +40,7 @@ pub fn run_gui(
     db_path: Option<PathBuf>,
     screenshot_dir: Option<PathBuf>,
     screenshot_check_path: Option<PathBuf>,
+    screenshot_mobile: bool,
 ) -> i32 {
     let mut builder = adw::Application::builder().application_id(APP_ID);
     if screenshot_dir.is_some() {
@@ -47,22 +48,27 @@ pub fn run_gui(
     }
     let app = builder.build();
 
-    let cfg = Rc::new(RefCell::new((db_path, screenshot_dir, screenshot_check_path)));
+    let cfg = Rc::new(RefCell::new((
+        db_path,
+        screenshot_dir,
+        screenshot_check_path,
+        screenshot_mobile,
+    )));
     app.connect_activate(move |application| {
         if let Some(win) = application.active_window() {
             win.present();
             return;
         }
-        let (dbp, sdir, schk) = cfg.borrow().clone();
-        build_main_window(application, dbp, sdir, schk);
+        let (dbp, sdir, schk, smob) = cfg.borrow().clone();
+        build_main_window(application, dbp, sdir, schk, smob);
     });
 
     app.run_with_args::<&str>(&[]).into()
 }
 
 fn capture_window_png(win: &adw::ApplicationWindow, out_path: &std::path::Path) {
-    let w = win.width().max(1260) as f64;
-    let h = win.height().max(800) as f64;
+    let w = win.width().max(1) as f64;
+    let h = win.height().max(1) as f64;
     let paintable = gtk::WidgetPaintable::new(Some(win));
     let snapshot = gtk::Snapshot::new();
     paintable.snapshot(&snapshot, w, h);
@@ -90,18 +96,25 @@ fn build_main_window(
     db_path: Option<PathBuf>,
     screenshot_dir: Option<PathBuf>,
     screenshot_check_path: Option<PathBuf>,
+    screenshot_mobile: bool,
 ) {
     ensure_css_loaded();
     let db = CatalogDB::open(db_path.as_deref()).expect("Failed opening DriveCrawl catalog database");
     let settings = db.get_settings();
     apply_color_scheme(&settings.theme);
 
+    let (def_w, def_h) = if screenshot_mobile {
+        (390, 760)
+    } else {
+        (1200, 780)
+    };
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("DriveCrawl")
-        .default_width(1260)
-        .default_height(800)
+        .default_width(def_w)
+        .default_height(def_h)
         .build();
+    window.set_size_request(360, 480);
     window.set_icon_name(Some("drivecrawl"));
 
     let toast_overlay = adw::ToastOverlay::new();
@@ -110,15 +123,73 @@ fn build_main_window(
     let header = adw::HeaderBar::new();
     let scan_btn = gtk::Button::with_label("Scan Drive");
     scan_btn.set_icon_name("list-add-symbolic");
+    scan_btn.set_tooltip_text(Some("Scan Drive into Catalog"));
     scan_btn.add_css_class("suggested-action");
     header.pack_start(&scan_btn);
 
     let stack = adw::ViewStack::new();
+    stack.set_hhomogeneous(false);
+    stack.set_vhomogeneous(false);
     let switcher = adw::ViewSwitcher::builder()
         .stack(&stack)
         .policy(adw::ViewSwitcherPolicy::Wide)
         .build();
+    let window_title = adw::WindowTitle::new("DriveCrawl", "");
     header.set_title_widget(Some(&switcher));
+
+    // Compact 360px-safe bottom navigation bar for narrow/mobile widths
+    let mobile_bar_revealer = gtk::Revealer::builder()
+        .reveal_child(false)
+        .transition_type(gtk::RevealerTransitionType::SlideUp)
+        .build();
+    let mobile_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    mobile_bar.set_homogeneous(true);
+    mobile_bar.add_css_class("toolbar");
+    let mut mobile_nav_btns: Vec<(&'static str, gtk::ToggleButton)> = Vec::new();
+    let nav_suppress = Rc::new(Cell::new(false));
+    for (tab_id, tab_lbl, tab_icon) in [
+        ("drives", "Drives", "drive-harddisk-symbolic"),
+        ("library", "Media", "video-display-symbolic"),
+        ("browser", "Files", "folder-symbolic"),
+        ("check", "Check", "emblem-ok-symbolic"),
+        ("dupes", "Dupes", "edit-copy-symbolic"),
+        ("cloud", "Cloud", "folder-remote-symbolic"),
+    ] {
+        let b = gtk::ToggleButton::new();
+        b.add_css_class("flat");
+        b.add_css_class("dc-mobile-nav-btn");
+        b.set_hexpand(true);
+        if tab_id == "drives" {
+            b.set_active(true);
+        }
+        let vbox = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        vbox.set_halign(gtk::Align::Center);
+        let ic = gtk::Image::from_icon_name(tab_icon);
+        ic.set_pixel_size(16);
+        let lb = gtk::Label::new(Some(tab_lbl));
+        lb.add_css_class("dc-mobile-nav-lbl");
+        vbox.append(&ic);
+        vbox.append(&lb);
+        b.set_child(Some(&vbox));
+
+        let st_c = stack.clone();
+        let sup_c = Rc::clone(&nav_suppress);
+        b.connect_toggled(move |btn| {
+            if sup_c.get() {
+                return;
+            }
+            if btn.is_active() {
+                st_c.set_visible_child_name(tab_id);
+            } else if st_c.visible_child_name().as_deref() == Some(tab_id) {
+                sup_c.set(true);
+                btn.set_active(true);
+                sup_c.set(false);
+            }
+        });
+        mobile_bar.append(&b);
+        mobile_nav_btns.push((tab_id, b));
+    }
+    mobile_bar_revealer.set_child(Some(&mobile_bar));
 
     let refresh_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
     refresh_btn.set_tooltip_text(Some("Refresh Drives & View"));
@@ -137,6 +208,7 @@ fn build_main_window(
     header.pack_end(&refresh_btn);
 
     toolbar_view.add_top_bar(&header);
+    toolbar_view.add_bottom_bar(&mobile_bar_revealer);
     toolbar_view.set_content(Some(&stack));
     toast_overlay.set_child(Some(&toolbar_view));
     window.set_content(Some(&toast_overlay));
@@ -479,7 +551,7 @@ fn build_main_window(
 
     let drives_page = Rc::new(DrivesPage::new(db.clone(), drives_callbacks));
 
-    // Populate ViewStack
+    // Populate ViewStack (desktop ViewSwitcher shows full titles; compact bottom bar uses short labels)
     stack.add_titled_with_icon(
         &drives_page.widget,
         Some("drives"),
@@ -570,8 +642,16 @@ fn build_main_window(
         let lp = Rc::clone(&library_page);
         let up = Rc::clone(&dupes_page);
         let cloud_loaded_once = Rc::new(std::cell::Cell::new(false));
+        let nav_btns_sync = mobile_nav_btns.clone();
+        let nav_sup_sync = Rc::clone(&nav_suppress);
         stack.connect_visible_child_name_notify(move |st| {
-            match st.visible_child_name().as_deref() {
+            let name = st.visible_child_name().map(|g| g.to_string());
+            nav_sup_sync.set(true);
+            for (id, b) in &nav_btns_sync {
+                b.set_active(name.as_deref() == Some(*id));
+            }
+            nav_sup_sync.set(false);
+            match name.as_deref() {
                 Some("library") => lp.refresh(),
                 Some("dupes") => up.refresh(),
                 Some("cloud") => {
@@ -723,40 +803,114 @@ fn build_main_window(
     browser_page.refresh();
     dupes_page.refresh();
 
+    // Adaptive Breakpoint (GNOME mobile <= 760sp)
+    let bp = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        760.0,
+        adw::LengthUnit::Sp,
+    ));
+    {
+        let h = header.clone();
+        let wt = window_title.clone();
+        let sb = mobile_bar_revealer.clone();
+        let dp = Rc::clone(&drives_page);
+        let lp = Rc::clone(&library_page);
+        let bpp = Rc::clone(&browser_page);
+        let chkp = Rc::clone(&check_page);
+        let cp = Rc::clone(&cloud_page);
+        let up = Rc::clone(&dupes_page);
+        bp.connect_apply(move |_| {
+            h.set_title_widget(Some(&wt));
+            sb.set_reveal_child(true);
+            dp.set_compact(true);
+            lp.set_compact(true);
+            bpp.set_compact(true);
+            chkp.set_compact(true);
+            cp.set_compact(true);
+            up.set_compact(true);
+        });
+    }
+    {
+        let h = header.clone();
+        let sw = switcher.clone();
+        let sb = mobile_bar_revealer.clone();
+        let dp = Rc::clone(&drives_page);
+        let lp = Rc::clone(&library_page);
+        let bpp = Rc::clone(&browser_page);
+        let chkp = Rc::clone(&check_page);
+        let cp = Rc::clone(&cloud_page);
+        let up = Rc::clone(&dupes_page);
+        bp.connect_unapply(move |_| {
+            h.set_title_widget(Some(&sw));
+            sb.set_reveal_child(false);
+            dp.set_compact(false);
+            lp.set_compact(false);
+            bpp.set_compact(false);
+            chkp.set_compact(false);
+            cp.set_compact(false);
+            up.set_compact(false);
+        });
+    }
+    window.add_breakpoint(bp);
+
     window.present();
 
     if let Some(dir) = screenshot_dir {
         let _ = std::fs::create_dir_all(&dir);
+        mobile_bar_revealer.set_transition_duration(0);
         let w = window.clone();
         let st = stack.clone();
         let lp = Rc::clone(&library_page);
         let cp = Rc::clone(&check_page);
         let up = Rc::clone(&dupes_page);
+        let to_log = toast_overlay.clone();
+        let hdr_log = header.clone();
+        let mob_log = mobile_bar_revealer.clone();
         let chk_p = screenshot_check_path;
 
+        let log_min_w = move |win: &adw::ApplicationWindow, tab: &str| {
+            let (win_min_w, _, _, _) = win.measure(gtk::Orientation::Horizontal, -1);
+            let (to_min_w, _, _, _) = to_log.measure(gtk::Orientation::Horizontal, -1);
+            let (to_min_h, _, _, _) = to_log.measure(gtk::Orientation::Vertical, -1);
+            let (hdr_min_w, _, _, _) = hdr_log.measure(gtk::Orientation::Horizontal, -1);
+            let (mob_min_w, _, _, _) = mob_log.measure(gtk::Orientation::Horizontal, -1);
+            println!(
+                "MEASURE[{tab}] win_min_w={win_min_w} toast_min_w={to_min_w} toast_min_h={to_min_h} hdr_min_w={hdr_min_w} mob_min_w={mob_min_w}"
+            );
+        };
+
         // Capture each native GTK4 view sequentially after layout settles
-        glib::timeout_add_local_once(std::time::Duration::from_millis(750), move || {
+        glib::timeout_add_local_once(std::time::Duration::from_millis(850), move || {
             st.set_visible_child_name("drives");
+            w.queue_draw();
             let w2 = w.clone();
             let d2 = dir.clone();
             let st2 = st.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(450), move || {
-                capture_window_png(&w2, &d2.join("drives.png"));
+            glib::timeout_add_local_once(std::time::Duration::from_millis(550), move || {
+                log_min_w(&w2, "drives");
+                let prefix = if screenshot_mobile { "mobile-" } else { "" };
+                capture_window_png(&w2, &d2.join(format!("{prefix}drives.png")));
 
                 st2.set_visible_child_name("library");
                 lp.select_first_series();
+                w2.queue_draw();
                 let w3 = w2.clone();
                 let d3 = d2.clone();
                 let st3 = st2.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_millis(550), move || {
-                    capture_window_png(&w3, &d3.join("library.png"));
+                glib::timeout_add_local_once(std::time::Duration::from_millis(750), move || {
+                    log_min_w(&w3, "library");
+                    capture_window_png(&w3, &d3.join(format!("{prefix}library.png")));
 
                     st3.set_visible_child_name("browser");
+                    w3.queue_draw();
                     let w4 = w3.clone();
                     let d4 = d3.clone();
                     let st4 = st3.clone();
                     glib::timeout_add_local_once(std::time::Duration::from_millis(550), move || {
-                        capture_window_png(&w4, &d4.join("browser.png"));
+                        log_min_w(&w4, "browser");
+                        if !screenshot_mobile {
+                            capture_window_png(&w4, &d4.join("browser.png"));
+                        }
 
                         st4.set_visible_child_name("check");
                         if let Some(ref p) = chk_p {
@@ -766,22 +920,31 @@ fn build_main_window(
                         let d5 = d4.clone();
                         let st5 = st4.clone();
                         glib::timeout_add_local_once(std::time::Duration::from_millis(950), move || {
-                            capture_window_png(&w5, &d5.join("check.png"));
+                            log_min_w(&w5, "check");
+                            capture_window_png(&w5, &d5.join(format!("{prefix}check.png")));
 
                             st5.set_visible_child_name("dupes");
                             up.refresh();
                             up.select_first_group();
+                            w5.queue_draw();
                             let w6 = w5.clone();
                             let d6 = d5.clone();
                             let st6 = st5.clone();
-                            glib::timeout_add_local_once(std::time::Duration::from_millis(550), move || {
-                                capture_window_png(&w6, &d6.join("duplicates.png"));
+                            glib::timeout_add_local_once(std::time::Duration::from_millis(850), move || {
+                                log_min_w(&w6, "dupes");
+                                if !screenshot_mobile {
+                                    capture_window_png(&w6, &d6.join("duplicates.png"));
+                                }
 
                                 st6.set_visible_child_name("cloud");
+                                w6.queue_draw();
                                 let w7 = w6.clone();
                                 let d7 = d6.clone();
-                                glib::timeout_add_local_once(std::time::Duration::from_millis(650), move || {
-                                    capture_window_png(&w7, &d7.join("cloud.png"));
+                                glib::timeout_add_local_once(std::time::Duration::from_millis(950), move || {
+                                    log_min_w(&w7, "cloud");
+                                    if !screenshot_mobile {
+                                        capture_window_png(&w7, &d7.join("cloud.png"));
+                                    }
                                     w7.close();
                                 });
                             });

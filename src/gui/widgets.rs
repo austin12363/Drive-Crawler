@@ -66,7 +66,13 @@ impl FileInspectorPanel {
         scroll.set_child(Some(&matches_box));
         root.append(&scroll);
 
-        let btn_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let btn_row = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .column_spacing(6)
+            .row_spacing(6)
+            .min_children_per_line(1)
+            .max_children_per_line(4)
+            .build();
         let verify_btn = gtk::Button::with_label("Verify BLAKE3");
         let quar_btn = gtk::Button::with_label("Quarantine");
         let trash_btn = gtk::Button::with_label("Move to Trash");

@@ -49,6 +49,15 @@ Browse configured `rclone` remotes (`gdrive:`, `onedrive:`, `sftp:`, `s3:`, etc.
 
 ![DriveCrawl Cloud Rclone](docs/screenshots/cloud.png)
 
+### Responsive / Mobile GNOME Layout (down to 360px)
+Built with `adw::Breakpoint`, collapsible `adw::OverlaySplitView` sidebars, wrapping toolbars, compact action menus, 2×2 KPI grids, and a bottom navigation bar so DriveCrawl resizes smoothly from wide desktop monitors down to `360px` GNOME mobile windows.
+
+<p align="center">
+  <img src="docs/screenshots/mobile-drives.png" alt="Mobile Drives View" width="260" />
+  <img src="docs/screenshots/mobile-library.png" alt="Mobile TV Library View" width="260" />
+  <img src="docs/screenshots/mobile-check.png" alt="Mobile Check View" width="260" />
+</p>
+
 ---
 
 ## Features
@@ -62,7 +71,7 @@ Browse configured `rclone` remotes (`gdrive:`, `onedrive:`, `sftp:`, `s3:`, etc.
 - **Copy-Unique Deduplicated Sync**: Copy only `Unique` files from a source drive/folder into an archive drive without transferring duplicates.
 - **BLAKE3 Verification & Safe Cleanup**: On-demand full-file BLAKE3 and 64KB Head+Mid+Tail fingerprints, plus Quarantine (`~/.local/share/drivecrawl/quarantine`), system Trash, and confirmed deletion with automatic companion subtitle handling.
 - **Rclone Cloud Browser & Transfer Queue**: Annotate remote folders against local drives, deep-check remote folders recursively, skip duplicates (`--exclude-from`), cap bandwidth (`--bwlimit`), and auto-index completed downloads.
-- **Native GNOME HIG & Icons**: Full GTK4 + Libadwaita dark/light adaptive styling (`adw::ViewStack`, `adw::ViewSwitcher`, `adw::HeaderBar`, `.desktop` launcher, full-color + symbolic SVG icons).
+- **Native Adaptive GNOME HIG & Icons**: Full GTK4 + Libadwaita dark/light adaptive UI (`adw::Breakpoint`, collapsible `adw::OverlaySplitView`, bottom mobile bar, desktop `adw::ViewSwitcher`, `.desktop` launcher, full-color + symbolic SVG icons) resizable cleanly down to `360px` mobile width.
 
 ---
 
@@ -72,14 +81,14 @@ Grab the latest pre-built binaries and packages from the [**Releases Page**](htt
 
 ### Fedora Linux (`.rpm`)
 ```bash
-sudo dnf install ./drivecrawl-3.0.0-1.fc45.x86_64.rpm
+sudo dnf install ./drivecrawl-3.1.0-1.fc45.x86_64.rpm
 ```
 This installs `/usr/bin/drivecrawl`, the GNOME application menu launcher (`drivecrawl.desktop`), and SVG icons.
 
 ### Portable Linux x86\_64 Archive (`.tar.gz`)
 ```bash
-tar -xzf drivecrawl-v3.0.0-linux-x86_64.tar.gz
-./drivecrawl-v3.0.0-linux-x86_64/drivecrawl
+tar -xzf drivecrawl-v3.1.0-linux-x86_64.tar.gz
+./drivecrawl-v3.1.0-linux-x86_64/drivecrawl
 ```
 *(Requires system runtime libraries `gtk4`, `libadwaita`, `sqlite-libs`, and optionally `rclone` for cloud transfers.)*
 
@@ -134,7 +143,7 @@ cargo build --release
 ### Build `.rpm` Package Locally
 ```bash
 bash scripts/build-rpm.sh
-# Outputs: dist/drivecrawl-3.0.0-1.fc*.x86_64.rpm and dist/drivecrawl-3.0.0-1.fc*.src.rpm
+# Outputs: dist/drivecrawl-3.1.0-1.fc*.x86_64.rpm and dist/drivecrawl-3.1.0-1.fc*.src.rpm
 ```
 
 ---
@@ -144,8 +153,8 @@ bash scripts/build-rpm.sh
 Pushing a version tag (`v*`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which runs all Rust release tests, builds the Fedora `x86_64` `.rpm`, `.src.rpm`, portable `.tar.gz`, and `SHA256SUMS.txt`, and publishes a GitHub Release automatically:
 
 ```bash
-git tag v3.0.0
-git push origin v3.0.0
+git tag v3.1.0
+git push origin v3.1.0
 ```
 
 ## License

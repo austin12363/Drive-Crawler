@@ -32,6 +32,7 @@ pub struct DuplicatesPage {
     mode_filter: Rc<RefCell<String>>,
     search_text: Rc<RefCell<String>>,
     groups_cache: Rc<RefCell<Vec<DuplicateGroup>>>,
+    compact: Rc<Cell<bool>>,
 }
 
 impl DuplicatesPage {
@@ -44,22 +45,29 @@ impl DuplicatesPage {
         win_provider: Rc<dyn Fn() -> gtk::Window>,
     ) -> Self {
         let widget = gtk::Paned::new(gtk::Orientation::Vertical);
-        widget.set_position(360);
-        widget.set_shrink_start_child(false);
-        widget.set_shrink_end_child(false);
+        widget.set_position(330);
+        widget.set_shrink_start_child(true);
+        widget.set_shrink_end_child(true);
 
         // Top section: toolbar + ColumnView of DuplicateGroupData
         let top_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        top_box.set_margin_top(12);
+        top_box.set_margin_top(10);
         top_box.set_margin_bottom(6);
-        top_box.set_margin_start(14);
-        top_box.set_margin_end(14);
+        top_box.set_margin_start(10);
+        top_box.set_margin_end(10);
 
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let search_entry = gtk::SearchEntry::new();
         search_entry.set_placeholder_text(Some("Search duplicate groups (show, movie, file)…"));
         search_entry.set_hexpand(true);
-        bar.append(&search_entry);
+        top_box.append(&search_entry);
+
+        let bar = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .column_spacing(6)
+            .row_spacing(6)
+            .min_children_per_line(2)
+            .max_children_per_line(6)
+            .build();
 
         let mut chip_btns = Vec::new();
         for (key, label) in [
@@ -80,19 +88,23 @@ impl DuplicatesPage {
         bar.append(&export_btn);
         top_box.append(&bar);
 
-        let opt_bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let opt_bar = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .column_spacing(10)
+            .row_spacing(4)
+            .min_children_per_line(1)
+            .max_children_per_line(4)
+            .build();
         let settings = db.get_settings();
         let case_cb = gtk::CheckButton::with_label("Case-Sensitive");
         case_cb.set_active(settings.case_sensitive);
         let empty_cb = gtk::CheckButton::with_label("Ignore 0-Byte Files");
         empty_cb.set_active(settings.ignore_empty_files);
-        let within_cb = gtk::CheckButton::with_label("Include Same-Drive Copies");
+        let within_cb = gtk::CheckButton::with_label("Same-Drive Copies");
         within_cb.set_active(settings.include_within_drive);
 
         let count_lbl = gtk::Label::new(Some("0 duplicate groups"));
         count_lbl.add_css_class("dim-label");
-        count_lbl.set_hexpand(true);
-        count_lbl.set_xalign(1.0);
 
         opt_bar.append(&case_cb);
         opt_bar.append(&empty_cb);
@@ -209,6 +221,8 @@ impl DuplicatesPage {
         col_view.append_column(&c_drv);
 
         let top_scroll = gtk::ScrolledWindow::new();
+        top_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        top_scroll.set_propagate_natural_width(false);
         top_scroll.set_vexpand(true);
         top_scroll.set_hexpand(true);
         top_scroll.set_child(Some(&col_view));
@@ -221,8 +235,8 @@ impl DuplicatesPage {
         let bottom_wrap = gtk::Box::new(gtk::Orientation::Vertical, 8);
         bottom_wrap.set_margin_top(10);
         bottom_wrap.set_margin_bottom(14);
-        bottom_wrap.set_margin_start(14);
-        bottom_wrap.set_margin_end(14);
+        bottom_wrap.set_margin_start(10);
+        bottom_wrap.set_margin_end(10);
 
         let copies_group = adw::PreferencesGroup::builder()
             .title("Copies in Selected Group")
@@ -251,10 +265,23 @@ impl DuplicatesPage {
             mode_filter: Rc::new(RefCell::new("all".to_string())),
             search_text: Rc::new(RefCell::new(String::new())),
             groups_cache: Rc::new(RefCell::new(Vec::new())),
+            compact: Rc::new(Cell::new(false)),
         };
 
         page.wire_events(&selection, &chip_btns, &export_btn);
         page
+    }
+
+    pub fn set_compact(&self, compact: bool) {
+        if self.compact.get() == compact {
+            return;
+        }
+        self.compact.set(compact);
+        let cur = self.selection.selected();
+        if cur != gtk::INVALID_LIST_POSITION {
+            self.selection.set_selected(gtk::INVALID_LIST_POSITION);
+            self.selection.set_selected(cur);
+        }
     }
 
     fn wire_events(
@@ -269,6 +296,7 @@ impl DuplicatesPage {
             let get_live = Rc::clone(&self.get_live_mount);
             let on_verify = Rc::clone(&self.on_verify_hash);
             let on_clean = Rc::clone(&self.on_cleanup);
+            let compact_ref = Rc::clone(&self.compact);
             let active_rows: Rc<RefCell<Vec<adw::ActionRow>>> = Rc::new(RefCell::new(Vec::new()));
 
             selection.connect_selected_item_notify(move |sel| {
@@ -283,6 +311,7 @@ impl DuplicatesPage {
                     return;
                 };
                 let grp = boxed.borrow::<DuplicateGroupData>().group.clone();
+                let is_compact = compact_ref.get();
                 copies_group.set_title(&format!(
                     "{} ({} copies · {} reclaimable)",
                     grp.title,
@@ -315,8 +344,16 @@ impl DuplicatesPage {
                         .title(&f.name)
                         .subtitle(&sub)
                         .build();
+                    row.set_title_lines(1);
+                    row.set_subtitle_lines(2);
 
-                    let verify_btn = gtk::Button::with_label("BLAKE3");
+                    let verify_btn = if is_compact {
+                        let b = gtk::Button::from_icon_name("emblem-ok-symbolic");
+                        b.set_tooltip_text(Some("Verify BLAKE3"));
+                        b
+                    } else {
+                        gtk::Button::with_label("BLAKE3")
+                    };
                     verify_btn.set_valign(gtk::Align::Center);
                     verify_btn.set_sensitive(is_mounted);
                     {
@@ -340,7 +377,13 @@ impl DuplicatesPage {
                         });
                     }
 
-                    let quar_btn = gtk::Button::with_label("Quarantine");
+                    let quar_btn = if is_compact {
+                        let b = gtk::Button::from_icon_name("folder-symbolic");
+                        b.set_tooltip_text(Some("Move to Quarantine"));
+                        b
+                    } else {
+                        gtk::Button::with_label("Quarantine")
+                    };
                     quar_btn.set_valign(gtk::Align::Center);
                     quar_btn.set_sensitive(is_mounted);
                     {
@@ -349,7 +392,13 @@ impl DuplicatesPage {
                         quar_btn.connect_clicked(move |_| cb(fc.clone(), "quarantine".into()));
                     }
 
-                    let trash_btn = gtk::Button::with_label("Trash");
+                    let trash_btn = if is_compact {
+                        let b = gtk::Button::from_icon_name("user-trash-symbolic");
+                        b.set_tooltip_text(Some("Move to Trash"));
+                        b
+                    } else {
+                        gtk::Button::with_label("Trash")
+                    };
                     trash_btn.set_valign(gtk::Align::Center);
                     trash_btn.set_sensitive(is_mounted);
                     {
@@ -358,7 +407,13 @@ impl DuplicatesPage {
                         trash_btn.connect_clicked(move |_| cb(fc.clone(), "trash".into()));
                     }
 
-                    let del_btn = gtk::Button::with_label("Delete");
+                    let del_btn = if is_compact {
+                        let b = gtk::Button::from_icon_name("edit-delete-symbolic");
+                        b.set_tooltip_text(Some("Delete Permanently"));
+                        b
+                    } else {
+                        gtk::Button::with_label("Delete")
+                    };
                     del_btn.add_css_class("destructive-action");
                     del_btn.set_valign(gtk::Align::Center);
                     del_btn.set_sensitive(is_mounted);

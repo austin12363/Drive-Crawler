@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use gtk4 as gtk;
-use gtk::{gio, glib, prelude::*};
+use gtk::{gio, glib, pango, prelude::*};
 
 use crate::checker::check_path_against_catalog;
 use crate::db::CatalogDB;
@@ -47,6 +47,7 @@ pub struct CheckPage {
     progress_row: gtk::Box,
     progress_bar: gtk::ProgressBar,
     progress_lbl: gtk::Label,
+    kpi_row: gtk::FlowBox,
     kpi_exact: gtk::Label,
     kpi_media: gtk::Label,
     kpi_unique: gtk::Label,
@@ -62,6 +63,7 @@ pub struct CheckPage {
     search_text: Rc<RefCell<String>>,
     cancel_flag: Rc<RefCell<Option<Arc<AtomicBool>>>>,
     suppress_dd: Rc<Cell<bool>>,
+    compact: Rc<Cell<bool>>,
     chip_btns: Vec<(&'static str, gtk::ToggleButton)>,
 }
 
@@ -95,124 +97,170 @@ impl CheckPage {
         win_provider: Rc<dyn Fn() -> gtk::Window>,
         on_saved: Rc<dyn Fn()>,
     ) -> Self {
-        let widget = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        widget.set_margin_top(12);
-        widget.set_margin_bottom(12);
-        widget.set_margin_start(14);
-        widget.set_margin_end(14);
+    let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    widget.set_margin_top(10);
+    widget.set_margin_bottom(10);
+    widget.set_margin_start(10);
+    widget.set_margin_end(10);
 
-        // Top bar: Drive selector + Path entry + actions
-        let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let drive_dropdown = gtk::DropDown::from_strings(&["Custom folder path…"]);
-        drive_dropdown.set_size_request(220, -1);
-        top_bar.append(&drive_dropdown);
-
-        let path_entry = gtk::Entry::new();
-        path_entry.set_placeholder_text(Some("Select mounted drive or folder to check…"));
-        path_entry.set_hexpand(true);
-        top_bar.append(&path_entry);
-
-        let browse_btn = gtk::Button::from_icon_name("folder-open-symbolic");
-        browse_btn.set_tooltip_text(Some("Browse Folder…"));
-        top_bar.append(&browse_btn);
-
-        let check_btn = gtk::Button::with_label("Check Now");
-        check_btn.add_css_class("suggested-action");
-        top_bar.append(&check_btn);
-
-        let cancel_btn = gtk::Button::with_label("Cancel");
-        cancel_btn.set_visible(false);
-        top_bar.append(&cancel_btn);
-
-        let save_btn = gtk::Button::with_label("Save to Catalog");
-        save_btn.set_sensitive(false);
-        top_bar.append(&save_btn);
-
-        let sync_btn = gtk::Button::with_label("Copy Unique to Drive…");
-        sync_btn.set_tooltip_text(Some(
-            "Deduplicated Sync: copy only Unique (non-duplicate) files from this folder to a destination drive",
-        ));
-        sync_btn.set_sensitive(false);
-        top_bar.append(&sync_btn);
-
-        let export_btn = gtk::Button::with_label("Export Report");
-        export_btn.set_sensitive(false);
-        top_bar.append(&export_btn);
-
-        widget.append(&top_bar);
-
-        // Progress strip
-        let progress_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        progress_row.set_visible(false);
-        let progress_bar = gtk::ProgressBar::new();
-        progress_bar.set_hexpand(true);
-        let progress_lbl = gtk::Label::new(Some("Checking…"));
-        progress_lbl.add_css_class("dim-label");
-        progress_row.append(&progress_bar);
-        progress_row.append(&progress_lbl);
-        widget.append(&progress_row);
-
-        // KPI strip
-        let kpi_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let (c_exact, kpi_exact) = make_kpi_card("EXACT DUPES", "dc-kpi-exact");
-        let (c_media, kpi_media) = make_kpi_card("SAME MEDIA", "dc-kpi-media");
-        let (c_uniq, kpi_unique) = make_kpi_card("UNIQUE FILES", "dc-kpi-unique");
-        let (c_usize, kpi_unique_size) = make_kpi_card("UNIQUE SIZE", "dc-kpi-accent");
-        kpi_row.append(&c_exact);
-        kpi_row.append(&c_media);
-        kpi_row.append(&c_uniq);
-        kpi_row.append(&c_usize);
-        widget.append(&kpi_row);
-
-        // Filter row
-        let filter_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let mut chip_btns = Vec::new();
-        for (key, label) in [
-            ("all", "All"),
-            ("exact", "Exact Dupes"),
-            ("media", "Same Media"),
-            ("unique", "Unique Only"),
-        ] {
-            let b = gtk::ToggleButton::with_label(label);
-            b.add_css_class("dc-chip");
-            if key == "all" {
-                b.set_active(true);
-            }
-            filter_row.append(&b);
-            chip_btns.push((key, b));
+    // Source bar: Drive dropdown + path entry + folder picker
+        let source_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let source_top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let drive_dropdown = gtk::DropDown::from_strings(&["Custom folder path…"]);
+    drive_dropdown.set_hexpand(true);
+    let dd_factory = gtk::SignalListItemFactory::new();
+    dd_factory.connect_setup(|_, obj| {
+        let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
+        let lb = gtk::Label::new(None);
+        lb.set_xalign(0.0);
+        lb.set_ellipsize(pango::EllipsizeMode::Middle);
+        item.set_child(Some(&lb));
+    });
+    dd_factory.connect_bind(|_, obj| {
+        let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
+        let lb = item.child().and_downcast::<gtk::Label>().unwrap();
+        if let Some(str_obj) = item.item().and_downcast::<gtk::StringObject>() {
+            lb.set_text(&str_obj.string());
         }
+    });
+    drive_dropdown.set_factory(Some(&dd_factory));
+    source_top.append(&drive_dropdown);
 
-        let exclude_same_cb = gtk::CheckButton::with_label("Exclude Same Drive");
-        exclude_same_cb.set_active(true);
-        exclude_same_cb.set_tooltip_text(Some(
-            "Do not flag a volume's own previously indexed files as duplicates",
-        ));
-        filter_row.append(&exclude_same_cb);
+    let browse_btn = gtk::Button::from_icon_name("folder-open-symbolic");
+    browse_btn.set_tooltip_text(Some("Browse Folder…"));
+    source_top.append(&browse_btn);
+    source_box.append(&source_top);
 
-        let search_entry = gtk::SearchEntry::new();
-        search_entry.set_placeholder_text(Some("Filter results by name, show, path…"));
-        search_entry.set_hexpand(true);
-        filter_row.append(&search_entry);
+    let path_entry = gtk::Entry::new();
+    path_entry.set_placeholder_text(Some("Select mounted drive or folder to check…"));
+    path_entry.set_hexpand(true);
+    source_box.append(&path_entry);
 
-        let count_lbl = gtk::Label::new(Some("Ready"));
-        count_lbl.add_css_class("dim-label");
-        filter_row.append(&count_lbl);
-        widget.append(&filter_row);
+    let actions_bar = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .column_spacing(6)
+        .row_spacing(6)
+        .min_children_per_line(1)
+        .max_children_per_line(6)
+        .build();
+
+    let check_btn = gtk::Button::with_label("Check Now");
+    check_btn.add_css_class("suggested-action");
+    actions_bar.append(&check_btn);
+
+    let cancel_btn = gtk::Button::with_label("Cancel");
+    cancel_btn.set_visible(false);
+    actions_bar.append(&cancel_btn);
+
+    let save_btn = gtk::Button::with_label("Save to Catalog");
+    save_btn.set_sensitive(false);
+    actions_bar.append(&save_btn);
+
+    let sync_btn = gtk::Button::with_label("Copy Unique…");
+    sync_btn.set_tooltip_text(Some(
+        "Deduplicated Sync: copy only Unique (non-duplicate) files from this folder to a destination drive",
+    ));
+    sync_btn.set_sensitive(false);
+    actions_bar.append(&sync_btn);
+
+    let export_btn = gtk::Button::with_label("Export Report");
+    export_btn.set_sensitive(false);
+    actions_bar.append(&export_btn);
+
+    source_box.append(&actions_bar);
+    widget.append(&source_box);
+
+    // Progress strip
+        let progress_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    progress_row.set_visible(false);
+    let progress_bar = gtk::ProgressBar::new();
+    progress_bar.set_hexpand(true);
+    let progress_lbl = gtk::Label::new(Some("Checking…"));
+    progress_lbl.add_css_class("dim-label");
+    progress_row.append(&progress_bar);
+    progress_row.append(&progress_lbl);
+    widget.append(&progress_row);
+
+    // Adaptive KPI strip (4 across desktop, 2x2 mobile)
+    let kpi_row = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .homogeneous(true)
+        .min_children_per_line(2)
+        .max_children_per_line(4)
+        .column_spacing(8)
+        .row_spacing(8)
+        .build();
+    let (c_exact, kpi_exact) = make_kpi_card("EXACT DUPES", "dc-kpi-exact");
+    let (c_media, kpi_media) = make_kpi_card("SAME MEDIA", "dc-kpi-media");
+    let (c_uniq, kpi_unique) = make_kpi_card("UNIQUE FILES", "dc-kpi-unique");
+    let (c_usize, kpi_unique_size) = make_kpi_card("UNIQUE SIZE", "dc-kpi-accent");
+    kpi_row.append(&c_exact);
+    kpi_row.append(&c_media);
+    kpi_row.append(&c_uniq);
+    kpi_row.append(&c_usize);
+    widget.append(&kpi_row);
+
+    // Filter row: wrapping chips + full-width search
+    let filter_chips = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .column_spacing(6)
+        .row_spacing(6)
+        .min_children_per_line(2)
+        .max_children_per_line(6)
+        .build();
+    let mut chip_btns = Vec::new();
+    for (key, label) in [
+        ("all", "All"),
+        ("exact", "Exact Dupes"),
+        ("media", "Same Media"),
+        ("unique", "Unique Only"),
+    ] {
+        let b = gtk::ToggleButton::with_label(label);
+        b.add_css_class("dc-chip");
+        if key == "all" {
+            b.set_active(true);
+        }
+        filter_chips.append(&b);
+        chip_btns.push((key, b));
+    }
+
+    let exclude_same_cb = gtk::CheckButton::with_label("Exclude Same Drive");
+    exclude_same_cb.set_active(true);
+    exclude_same_cb.set_tooltip_text(Some(
+        "Do not flag a volume's own previously indexed files as duplicates",
+    ));
+    filter_chips.append(&exclude_same_cb);
+
+    let count_lbl = gtk::Label::new(Some("Ready"));
+    count_lbl.add_css_class("dim-label");
+    filter_chips.append(&count_lbl);
+    widget.append(&filter_chips);
+
+    let search_entry = gtk::SearchEntry::new();
+    search_entry.set_placeholder_text(Some("Filter results by name, show, path…"));
+    search_entry.set_hexpand(true);
+    widget.append(&search_entry);
 
         // Table + Inspector
         let current_report: Rc<RefCell<Option<CheckReport>>> = Rc::new(RefCell::new(None));
 
         let insp_verify_cb = Rc::clone(&on_verify_hash);
         let insp_cleanup_cb = Rc::clone(&on_cleanup);
+        let compact_flag = Rc::new(Cell::new(false));
         let inspector = FileInspectorPanel::new(insp_verify_cb, insp_cleanup_cb);
 
         let insp_for_select = inspector.clone();
         let rep_for_select = Rc::clone(&current_report);
+        let cf_for_select = Rc::clone(&compact_flag);
         let (col_view, store, _selection) = build_file_column_view(Rc::new(move |opt| {
             let Some(row) = opt else {
                 insp_for_select.clear_selection();
+                if cf_for_select.get() {
+                    insp_for_select.root.set_visible(false);
+                }
                 return;
             };
+            insp_for_select.root.set_visible(true);
             let mounted = rep_for_select
                 .borrow()
                 .as_ref()
@@ -222,6 +270,9 @@ impl CheckPage {
         }));
 
         let scroll = gtk::ScrolledWindow::new();
+        scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        scroll.set_propagate_natural_width(false);
+        scroll.set_min_content_height(90);
         scroll.set_vexpand(true);
         scroll.set_hexpand(true);
         scroll.set_child(Some(&col_view));
@@ -245,6 +296,7 @@ impl CheckPage {
             progress_row,
             progress_bar,
             progress_lbl,
+            kpi_row,
             kpi_exact,
             kpi_media,
             kpi_unique,
@@ -260,6 +312,7 @@ impl CheckPage {
             search_text: Rc::new(RefCell::new(String::new())),
             cancel_flag: Rc::new(RefCell::new(None)),
             suppress_dd: Rc::new(Cell::new(false)),
+            compact: compact_flag,
             chip_btns,
         };
 
@@ -477,6 +530,22 @@ impl CheckPage {
             status_filter: Rc::clone(&self.status_filter),
             search_text: Rc::clone(&self.search_text),
             cancel_flag: Rc::clone(&self.cancel_flag),
+        }
+    }
+
+    pub fn set_compact(&self, compact: bool) {
+        self.compact.set(compact);
+        self.kpi_row
+            .set_max_children_per_line(if compact { 2 } else { 4 });
+        let m = if compact { 6 } else { 12 };
+        self.widget.set_margin_start(m);
+        self.widget.set_margin_end(m);
+        self.widget.set_margin_top(m);
+        self.widget.set_margin_bottom(m);
+        if compact {
+            self.inspector.root.set_visible(false);
+        } else {
+            self.inspector.root.set_visible(true);
         }
     }
 

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4 as gtk;
@@ -23,15 +24,17 @@ pub struct DrivesPage {
     pub widget: gtk::ScrolledWindow,
     db: CatalogDB,
     callbacks: DrivesCallbacks,
+    clamp: adw::Clamp,
     summary_lbl: gtk::Label,
     status_page: adw::StatusPage,
-    kpi_row: gtk::Box,
+    kpi_row: gtk::FlowBox,
     kpi_drives: gtk::Label,
     kpi_files: gtk::Label,
     kpi_tv_mov: gtk::Label,
     kpi_reclaim: gtk::Label,
     cat_container: gtk::Box,
     mnt_container: gtk::Box,
+    compact: Rc<Cell<bool>>,
 }
 
 impl DrivesPage {
@@ -40,23 +43,30 @@ impl DrivesPage {
         widget.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
 
         let clamp = adw::Clamp::builder().maximum_size(1020).build();
-        clamp.set_margin_top(20);
+        clamp.set_margin_top(16);
         clamp.set_margin_bottom(24);
-        clamp.set_margin_start(18);
-        clamp.set_margin_end(18);
+        clamp.set_margin_start(12);
+        clamp.set_margin_end(12);
 
-        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+        let root_box = gtk::Box::new(gtk::Orientation::Vertical, 16);
         clamp.set_child(Some(&root_box));
         widget.set_child(Some(&clamp));
 
         let summary_lbl = gtk::Label::new(None);
         summary_lbl.set_xalign(0.0);
+        summary_lbl.set_wrap(true);
         summary_lbl.add_css_class("dim-label");
         root_box.append(&summary_lbl);
 
-        // Storage & Media Analytics KPI Cards
-        let kpi_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        kpi_row.set_homogeneous(true);
+        // Adaptive Storage & Media Analytics KPI Cards (4 across desktop, 2x2 mobile)
+        let kpi_row = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(true)
+            .min_children_per_line(2)
+            .max_children_per_line(4)
+            .column_spacing(10)
+            .row_spacing(10)
+            .build();
         let kpi_drives = Self::make_kpi(&kpi_row, "CATALOGED DRIVES", "dc-kpi-accent");
         let kpi_files = Self::make_kpi(&kpi_row, "INDEXED STORAGE", "dc-kpi-unique");
         let kpi_tv_mov = Self::make_kpi(&kpi_row, "TV / MOVIES", "dc-kpi-media");
@@ -92,6 +102,7 @@ impl DrivesPage {
             widget,
             db,
             callbacks,
+            clamp,
             summary_lbl,
             status_page,
             kpi_row,
@@ -101,12 +112,26 @@ impl DrivesPage {
             kpi_reclaim,
             cat_container,
             mnt_container,
+            compact: Rc::new(Cell::new(false)),
         };
         page.refresh();
         page
     }
 
-    fn make_kpi(parent: &gtk::Box, title: &str, css: &str) -> gtk::Label {
+    pub fn set_compact(&self, compact: bool) {
+        if self.compact.get() == compact {
+            return;
+        }
+        self.compact.set(compact);
+        self.kpi_row
+            .set_max_children_per_line(if compact { 2 } else { 4 });
+        let m = if compact { 8 } else { 18 };
+        self.clamp.set_margin_start(m);
+        self.clamp.set_margin_end(m);
+        self.refresh();
+    }
+
+    fn make_kpi(parent: &gtk::FlowBox, title: &str, css: &str) -> gtk::Label {
         let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
         card.add_css_class("dc-kpi-card");
         let t = gtk::Label::new(Some(title));
@@ -199,25 +224,39 @@ impl DrivesPage {
     }
 
     fn build_cataloged_row(&self, d: &DriveRecord, live_mp: &str, is_online: bool) -> adw::ActionRow {
+        let is_compact = self.compact.get();
+        let status_prefix = if is_compact {
+            if is_online {
+                "Online · "
+            } else {
+                "Offline · "
+            }
+        } else {
+            ""
+        };
         let row = adw::ActionRow::builder()
             .title(&d.label)
             .subtitle(&format!(
-                "{} files · {} · {} · Scanned {}",
+                "{status_prefix}{} files · {} · {} · Scanned {}",
                 d.file_count,
                 format_size(d.total_file_bytes),
                 if live_mp.is_empty() { "—" } else { live_mp },
                 format_iso_timestamp(&d.last_scanned_at)
             ))
             .build();
+        row.set_title_lines(1);
+        row.set_subtitle_lines(2);
         row.add_prefix(&gtk::Image::from_icon_name(if is_online {
             "drive-harddisk-symbolic"
         } else {
             "drive-harddisk-ieee1394-symbolic"
         }));
-        row.add_suffix(&make_status_pill(
-            if is_online { "mounted" } else { "offline" },
-            None,
-        ));
+        if !is_compact {
+            row.add_suffix(&make_status_pill(
+                if is_online { "mounted" } else { "offline" },
+                None,
+            ));
+        }
 
         let browse_btn = gtk::Button::with_label("Browse");
         browse_btn.add_css_class("suggested-action");
@@ -229,55 +268,132 @@ impl DrivesPage {
         }
         row.add_suffix(&browse_btn);
 
-        let rescan_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
-        rescan_btn.set_tooltip_text(Some("Re-scan Drive"));
-        rescan_btn.set_valign(gtk::Align::Center);
-        rescan_btn.set_sensitive(is_online);
-        {
-            let cb = Rc::clone(&self.callbacks.on_scan);
-            let mp = live_mp.to_string();
-            let lbl = d.label.clone();
-            rescan_btn.connect_clicked(move |_| cb(mp.clone(), lbl.clone()));
-        }
-        row.add_suffix(&rescan_btn);
+        if is_compact {
+            let pop_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            pop_box.set_margin_top(6);
+            pop_box.set_margin_bottom(6);
+            pop_box.set_margin_start(6);
+            pop_box.set_margin_end(6);
 
-        let chk_btn = gtk::Button::from_icon_name("edit-find-symbolic");
-        chk_btn.set_tooltip_text(Some("Check vs Other Drives"));
-        chk_btn.set_valign(gtk::Align::Center);
-        chk_btn.set_sensitive(is_online);
-        {
-            let cb = Rc::clone(&self.callbacks.on_check);
-            let mp = live_mp.to_string();
-            let lbl = d.label.clone();
-            chk_btn.connect_clicked(move |_| cb(mp.clone(), lbl.clone()));
-        }
-        row.add_suffix(&chk_btn);
+            let menu_btn = gtk::MenuButton::builder()
+                .icon_name("view-more-symbolic")
+                .tooltip_text("More Drive Actions")
+                .valign(gtk::Align::Center)
+                .build();
+            let popover = gtk::Popover::new();
 
-        let exp_btn = gtk::Button::from_icon_name("document-save-as-symbolic");
-        exp_btn.set_tooltip_text(Some("Export Catalog"));
-        exp_btn.set_valign(gtk::Align::Center);
-        {
-            let cb = Rc::clone(&self.callbacks.on_export);
-            let drv = d.clone();
-            exp_btn.connect_clicked(move |_| cb(drv.clone()));
-        }
-        row.add_suffix(&exp_btn);
+            let rescan_b = gtk::Button::with_label("Re-scan Drive");
+            rescan_b.add_css_class("flat");
+            rescan_b.set_sensitive(is_online);
+            {
+                let cb = Rc::clone(&self.callbacks.on_scan);
+                let mp = live_mp.to_string();
+                let lbl = d.label.clone();
+                let p = popover.clone();
+                rescan_b.connect_clicked(move |_| {
+                    p.popdown();
+                    cb(mp.clone(), lbl.clone());
+                });
+            }
+            pop_box.append(&rescan_b);
 
-        let forget_btn = gtk::Button::from_icon_name("user-trash-symbolic");
-        forget_btn.set_tooltip_text(Some("Forget from Catalog"));
-        forget_btn.add_css_class("destructive-action");
-        forget_btn.set_valign(gtk::Align::Center);
-        {
-            let cb = Rc::clone(&self.callbacks.on_forget);
-            let drv = d.clone();
-            forget_btn.connect_clicked(move |_| cb(drv.clone()));
+            let chk_b = gtk::Button::with_label("Check vs Drives");
+            chk_b.add_css_class("flat");
+            chk_b.set_sensitive(is_online);
+            {
+                let cb = Rc::clone(&self.callbacks.on_check);
+                let mp = live_mp.to_string();
+                let lbl = d.label.clone();
+                let p = popover.clone();
+                chk_b.connect_clicked(move |_| {
+                    p.popdown();
+                    cb(mp.clone(), lbl.clone());
+                });
+            }
+            pop_box.append(&chk_b);
+
+            let exp_b = gtk::Button::with_label("Export Catalog");
+            exp_b.add_css_class("flat");
+            {
+                let cb = Rc::clone(&self.callbacks.on_export);
+                let drv = d.clone();
+                let p = popover.clone();
+                exp_b.connect_clicked(move |_| {
+                    p.popdown();
+                    cb(drv.clone());
+                });
+            }
+            pop_box.append(&exp_b);
+
+            let del_b = gtk::Button::with_label("Forget from Catalog");
+            del_b.add_css_class("flat");
+            del_b.add_css_class("destructive-action");
+            {
+                let cb = Rc::clone(&self.callbacks.on_forget);
+                let drv = d.clone();
+                let p = popover.clone();
+                del_b.connect_clicked(move |_| {
+                    p.popdown();
+                    cb(drv.clone());
+                });
+            }
+            pop_box.append(&del_b);
+
+            popover.set_child(Some(&pop_box));
+            menu_btn.set_popover(Some(&popover));
+            row.add_suffix(&menu_btn);
+        } else {
+            let rescan_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
+            rescan_btn.set_tooltip_text(Some("Re-scan Drive"));
+            rescan_btn.set_valign(gtk::Align::Center);
+            rescan_btn.set_sensitive(is_online);
+            {
+                let cb = Rc::clone(&self.callbacks.on_scan);
+                let mp = live_mp.to_string();
+                let lbl = d.label.clone();
+                rescan_btn.connect_clicked(move |_| cb(mp.clone(), lbl.clone()));
+            }
+            row.add_suffix(&rescan_btn);
+
+            let chk_btn = gtk::Button::from_icon_name("edit-find-symbolic");
+            chk_btn.set_tooltip_text(Some("Check vs Other Drives"));
+            chk_btn.set_valign(gtk::Align::Center);
+            chk_btn.set_sensitive(is_online);
+            {
+                let cb = Rc::clone(&self.callbacks.on_check);
+                let mp = live_mp.to_string();
+                let lbl = d.label.clone();
+                chk_btn.connect_clicked(move |_| cb(mp.clone(), lbl.clone()));
+            }
+            row.add_suffix(&chk_btn);
+
+            let exp_btn = gtk::Button::from_icon_name("document-save-as-symbolic");
+            exp_btn.set_tooltip_text(Some("Export Catalog"));
+            exp_btn.set_valign(gtk::Align::Center);
+            {
+                let cb = Rc::clone(&self.callbacks.on_export);
+                let drv = d.clone();
+                exp_btn.connect_clicked(move |_| cb(drv.clone()));
+            }
+            row.add_suffix(&exp_btn);
+
+            let forget_btn = gtk::Button::from_icon_name("user-trash-symbolic");
+            forget_btn.set_tooltip_text(Some("Forget from Catalog"));
+            forget_btn.add_css_class("destructive-action");
+            forget_btn.set_valign(gtk::Align::Center);
+            {
+                let cb = Rc::clone(&self.callbacks.on_forget);
+                let drv = d.clone();
+                forget_btn.connect_clicked(move |_| cb(drv.clone()));
+            }
+            row.add_suffix(&forget_btn);
         }
-        row.add_suffix(&forget_btn);
 
         row
     }
 
     fn build_mounted_row(&self, m: &MountedDrive) -> adw::ActionRow {
+        let is_compact = self.compact.get();
         let row = adw::ActionRow::builder()
             .title(&m.display_name())
             .subtitle(&format!(
@@ -288,13 +404,15 @@ impl DrivesPage {
                 format_size(m.free_bytes)
             ))
             .build();
+        row.set_title_lines(1);
+        row.set_subtitle_lines(2);
         row.add_prefix(&gtk::Image::from_icon_name(if m.removable {
             "drive-removable-media-symbolic"
         } else {
             "drive-harddisk-symbolic"
         }));
 
-        if m.total_bytes > 0 {
+        if !is_compact && m.total_bytes > 0 {
             let used = ((m.total_bytes.saturating_sub(m.free_bytes)) as f64 / m.total_bytes as f64)
                 .clamp(0.0, 1.0);
             let lvl = gtk::LevelBar::for_interval(0.0, 1.0);
@@ -315,7 +433,7 @@ impl DrivesPage {
         }
         row.add_suffix(&scan_btn);
 
-        let chk_btn = gtk::Button::with_label("Check Dupes");
+        let chk_btn = gtk::Button::with_label(if is_compact { "Check" } else { "Check Dupes" });
         chk_btn.set_valign(gtk::Align::Center);
         {
             let cb = Rc::clone(&self.callbacks.on_check);

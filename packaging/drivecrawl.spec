@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           drivecrawl
-Version:        3.0.0
+Version:        3.1.0
 Release:        1%{?dist}
 Summary:        Native GNOME GTK4 + Libadwaita media drive catalog, deduplicator, and rclone sync tool
 
@@ -58,6 +58,9 @@ install -Dpm 0644 packaging/drivecrawl-symbolic.svg %{buildroot}%{_datadir}/icon
 %{_datadir}/icons/hicolor/symbolic/apps/drivecrawl-symbolic.svg
 
 %changelog
+* Thu Dec 17 2026 DriveCrawl Maintainers <maintainers@drivecrawl.invalid> - 3.1.0-1
+- Make GNOME GTK4 + Libadwaita UI fully adaptive down to 360px mobile widths (adw::Breakpoint, adw::ViewSwitcherBar, adw::OverlaySplitView, wrapping FlowBox toolbars & KPIs)
+
 * Wed Dec 16 2026 DriveCrawl Maintainers <maintainers@drivecrawl.invalid> - 3.0.0-1
 - Rewrite DriveCrawl in 100%% pure Rust (GTK4 + Libadwaita + FTS5 + BLAKE3 + Rayon)
 - Add TV Series & Missing Episode Library, Deduplicated Copy-Unique Sync, and Storage Analytics

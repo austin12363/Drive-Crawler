@@ -42,7 +42,8 @@ pub struct CloudPage {
     on_catalog_changed: Rc<dyn Fn()>,
     banner: adw::Banner,
     status_overlay: adw::StatusPage,
-    main_paned: gtk::Paned,
+    main_split: adw::OverlaySplitView,
+    sidebar_toggle: gtk::ToggleButton,
     remotes_list: gtk::ListBox,
     dest_dropdown: gtk::DropDown,
     dest_entry: gtk::Entry,
@@ -100,16 +101,16 @@ impl CloudPage {
             .build();
         widget.append(&status_overlay);
 
-        let main_paned = gtk::Paned::new(gtk::Orientation::Horizontal);
-        main_paned.set_position(295);
-        main_paned.set_shrink_start_child(false);
-        main_paned.set_shrink_end_child(false);
-        main_paned.set_vexpand(true);
+        let main_split = adw::OverlaySplitView::builder()
+            .min_sidebar_width(220.0)
+            .max_sidebar_width(300.0)
+            .sidebar_width_fraction(0.28)
+            .build();
+        main_split.set_vexpand(true);
 
         // Left Sidebar: Remotes + Destination Hard Drive + Transfer Switches
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 10);
         sidebar.add_css_class("dc-sidebar");
-        sidebar.set_size_request(265, -1);
 
         let rem_hdr = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let rem_lbl = gtk::Label::new(Some("RCLONE REMOTES"));
@@ -143,6 +144,22 @@ impl CloudPage {
         sidebar.append(&dst_lbl);
 
         let dest_dropdown = gtk::DropDown::from_strings(&["Custom folder…"]);
+        let dd_factory = gtk::SignalListItemFactory::new();
+        dd_factory.connect_setup(|_, obj| {
+            let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
+            let lb = gtk::Label::new(None);
+            lb.set_xalign(0.0);
+            lb.set_ellipsize(pango::EllipsizeMode::Middle);
+            item.set_child(Some(&lb));
+        });
+        dd_factory.connect_bind(|_, obj| {
+            let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
+            let lb = item.child().and_downcast::<gtk::Label>().unwrap();
+            if let Some(str_obj) = item.item().and_downcast::<gtk::StringObject>() {
+                lb.set_text(&str_obj.string());
+            }
+        });
+        dest_dropdown.set_factory(Some(&dd_factory));
         sidebar.append(&dest_dropdown);
 
         let dst_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -177,45 +194,72 @@ impl CloudPage {
         idx_row.append(&auto_index_switch);
         sidebar.append(&idx_row);
 
-        main_paned.set_start_child(Some(&sidebar));
+        main_split.set_sidebar(Some(&sidebar));
 
         // Right Area: Navigation bar + Remote table + Inspector + Transfer Queue
-        let right = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        right.set_margin_top(12);
-        right.set_margin_bottom(12);
-        right.set_margin_start(14);
-        right.set_margin_end(14);
+        let right = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        right.set_margin_top(10);
+        right.set_margin_bottom(10);
+        right.set_margin_start(10);
+        right.set_margin_end(10);
 
-        let nav = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let nav = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let sidebar_toggle = gtk::ToggleButton::new();
+        sidebar_toggle.set_icon_name("sidebar-show-symbolic");
+        sidebar_toggle.set_tooltip_text(Some("Toggle Remotes & Destination Sidebar"));
+        sidebar_toggle.set_visible(false);
+        main_split
+            .bind_property("show-sidebar", &sidebar_toggle, "active")
+            .bidirectional()
+            .sync_create()
+            .build();
+        nav.append(&sidebar_toggle);
+
         let up_btn = gtk::Button::from_icon_name("go-up-symbolic");
         up_btn.set_tooltip_text(Some("Parent Cloud Folder"));
         up_btn.set_sensitive(false);
         nav.append(&up_btn);
 
-        let crumb_lbl = gtk::Label::new(Some("Select an rclone remote on the left"));
+        let crumb_lbl = gtk::Label::new(Some("Select an rclone remote"));
         crumb_lbl.set_xalign(0.0);
         crumb_lbl.set_ellipsize(pango::EllipsizeMode::Middle);
         crumb_lbl.set_hexpand(true);
         crumb_lbl.add_css_class("heading");
         nav.append(&crumb_lbl);
+        right.append(&nav);
+
+        let action_flow = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .column_spacing(6)
+            .row_spacing(6)
+            .min_children_per_line(1)
+            .max_children_per_line(4)
+            .build();
 
         let deep_check_btn = gtk::Button::with_label("Deep Check Folder");
         deep_check_btn.set_sensitive(false);
-        nav.append(&deep_check_btn);
+        action_flow.append(&deep_check_btn);
 
         let select_new_btn = gtk::Button::with_label("Select All New");
-        nav.append(&select_new_btn);
+        action_flow.append(&select_new_btn);
 
         let pull_btn = gtk::Button::with_label("Transfer Selected");
         pull_btn.add_css_class("suggested-action");
-        nav.append(&pull_btn);
-        right.append(&nav);
+        action_flow.append(&pull_btn);
+        right.append(&action_flow);
 
-        let filter_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let search_entry = gtk::SearchEntry::new();
         search_entry.set_placeholder_text(Some("Filter remote files…"));
         search_entry.set_hexpand(true);
-        filter_row.append(&search_entry);
+        right.append(&search_entry);
+
+        let filter_row = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .column_spacing(6)
+            .row_spacing(6)
+            .min_children_per_line(2)
+            .max_children_per_line(5)
+            .build();
 
         let mut chip_btns = Vec::new();
         for (key, lbl) in [
@@ -395,6 +439,8 @@ impl CloudPage {
         col_view.append_column(&c_md);
 
         let table_scroll = gtk::ScrolledWindow::new();
+        table_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        table_scroll.set_propagate_natural_width(false);
         table_scroll.set_vexpand(true);
         table_scroll.set_hexpand(true);
         table_scroll.set_child(Some(&col_view));
@@ -403,8 +449,9 @@ impl CloudPage {
         // Cross-drive inspector card
         let insp_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
         insp_card.add_css_class("dc-inspector");
-        let insp_title = gtk::Label::new(Some("Select a cloud file to see matching copies on your hard drives."));
+        let insp_title = gtk::Label::new(Some("Select a cloud file to inspect local matches."));
         insp_title.set_xalign(0.0);
+        insp_title.set_ellipsize(pango::EllipsizeMode::Middle);
         insp_title.add_css_class("heading");
         insp_card.append(&insp_title);
         let insp_details = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -420,6 +467,7 @@ impl CloudPage {
         q_title.add_css_class("dim-label");
         let transfer_status_lbl = gtk::Label::new(Some("Idle"));
         transfer_status_lbl.add_css_class("dim-label");
+        transfer_status_lbl.set_ellipsize(pango::EllipsizeMode::End);
         transfer_status_lbl.set_hexpand(true);
         transfer_status_lbl.set_xalign(1.0);
         let cancel_btn = gtk::Button::with_label("Cancel Active");
@@ -442,8 +490,8 @@ impl CloudPage {
         q_card.append(&q_scroll);
         right.append(&q_card);
 
-        main_paned.set_end_child(Some(&right));
-        widget.append(&main_paned);
+        main_split.set_content(Some(&right));
+        widget.append(&main_split);
 
         let page = Self {
             widget,
@@ -453,7 +501,8 @@ impl CloudPage {
             on_catalog_changed,
             banner,
             status_overlay,
-            main_paned,
+            main_split,
+            sidebar_toggle,
             remotes_list,
             dest_dropdown,
             dest_entry,
@@ -747,7 +796,7 @@ impl CloudPage {
             on_catalog_changed: Rc::clone(&self.on_catalog_changed),
             banner: self.banner.clone(),
             status_overlay: self.status_overlay.clone(),
-            main_paned: self.main_paned.clone(),
+            main_split: self.main_split.clone(),
             remotes_list: self.remotes_list.clone(),
             dest_dropdown: self.dest_dropdown.clone(),
             dest_entry: self.dest_entry.clone(),
@@ -778,6 +827,11 @@ impl CloudPage {
         }
     }
 
+    pub fn set_compact(&self, compact: bool) {
+        self.main_split.set_collapsed(compact);
+        self.sidebar_toggle.set_visible(compact);
+    }
+
     pub fn refresh(&self) {
         self.clone_handle().refresh();
     }
@@ -790,7 +844,7 @@ struct CloudHandle {
     on_catalog_changed: Rc<dyn Fn()>,
     banner: adw::Banner,
     status_overlay: adw::StatusPage,
-    main_paned: gtk::Paned,
+    main_split: adw::OverlaySplitView,
     remotes_list: gtk::ListBox,
     dest_dropdown: gtk::DropDown,
     dest_entry: gtk::Entry,
@@ -856,7 +910,7 @@ impl CloudHandle {
                 "Install rclone (`sudo dnf install rclone`) and run `rclone config` to browse cloud storage and check duplicates before downloading.",
             ));
             self.status_overlay.set_visible(true);
-            self.main_paned.set_visible(false);
+            self.main_split.set_visible(false);
             return;
         }
 
@@ -884,10 +938,10 @@ impl CloudHandle {
                                 "Run `rclone config` in a terminal to connect Google Drive, OneDrive, SFTP, S3, or any cloud server.",
                             ));
                             h.status_overlay.set_visible(true);
-                            h.main_paned.set_visible(false);
+                            h.main_split.set_visible(false);
                         } else {
                             h.status_overlay.set_visible(false);
-                            h.main_paned.set_visible(true);
+                            h.main_split.set_visible(true);
                             for r in &rems {
                                 let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                                 row_box.set_margin_top(4);

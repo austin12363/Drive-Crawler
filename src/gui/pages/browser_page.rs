@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use gtk4 as gtk;
 use gtk::{gio, pango, prelude::*};
+use libadwaita as adw;
 
 use crate::db::CatalogDB;
 use crate::exporter::export_file_rows;
@@ -13,7 +14,7 @@ use crate::gui::widgets::{build_file_column_view, FileInspectorPanel};
 use crate::models::{format_size, DriveRecord, FileRecord, FileWithStatus, MatchEntry};
 
 pub struct BrowserPage {
-    pub widget: gtk::Paned,
+    pub widget: adw::OverlaySplitView,
     pub store: gio::ListStore,
     db: CatalogDB,
     #[allow(dead_code)]
@@ -22,6 +23,7 @@ pub struct BrowserPage {
     win_provider: Rc<dyn Fn() -> gtk::Window>,
     drive_dropdown: gtk::DropDown,
     up_btn: gtk::Button,
+    sidebar_toggle: gtk::ToggleButton,
     folder_crumb: gtk::Label,
     folder_listbox: gtk::ListBox,
     search_entry: gtk::SearchEntry,
@@ -48,14 +50,14 @@ impl BrowserPage {
         show_toast: Rc<dyn Fn(String)>,
         win_provider: Rc<dyn Fn() -> gtk::Window>,
     ) -> Self {
-        let widget = gtk::Paned::new(gtk::Orientation::Horizontal);
-        widget.set_position(295);
-        widget.set_shrink_start_child(false);
-        widget.set_shrink_end_child(false);
+        let widget = adw::OverlaySplitView::builder()
+            .min_sidebar_width(220.0)
+            .max_sidebar_width(300.0)
+            .sidebar_width_fraction(0.28)
+            .build();
 
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 10);
         sidebar.add_css_class("dc-sidebar");
-        sidebar.set_size_request(250, -1);
 
         let drv_lbl = gtk::Label::new(Some("DRIVE"));
         drv_lbl.set_xalign(0.0);
@@ -94,15 +96,26 @@ impl BrowserPage {
         folder_listbox.set_selection_mode(gtk::SelectionMode::Single);
         fld_scroll.set_child(Some(&folder_listbox));
         sidebar.append(&fld_scroll);
-        widget.set_start_child(Some(&sidebar));
+        widget.set_sidebar(Some(&sidebar));
 
-        let right = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        right.set_margin_top(12);
-        right.set_margin_bottom(12);
-        right.set_margin_start(14);
-        right.set_margin_end(14);
+        let right = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        right.set_margin_top(10);
+        right.set_margin_bottom(10);
+        right.set_margin_start(10);
+        right.set_margin_end(10);
 
-        let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let sidebar_toggle = gtk::ToggleButton::new();
+        sidebar_toggle.set_icon_name("sidebar-show-symbolic");
+        sidebar_toggle.set_tooltip_text(Some("Toggle Drives & Folders Sidebar"));
+        sidebar_toggle.set_visible(false);
+        widget
+            .bind_property("show-sidebar", &sidebar_toggle, "active")
+            .bidirectional()
+            .sync_create()
+            .build();
+        top_bar.append(&sidebar_toggle);
+
         let search_entry = gtk::SearchEntry::new();
         search_entry.set_placeholder_text(Some("Instant FTS5 search: filename, TV show, S01E01, movie…"));
         search_entry.set_hexpand(true);
@@ -113,7 +126,13 @@ impl BrowserPage {
         top_bar.append(&exp_btn);
         right.append(&top_bar);
 
-        let chip_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let chip_box = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .column_spacing(6)
+            .row_spacing(6)
+            .min_children_per_line(2)
+            .max_children_per_line(8)
+            .build();
         let mut chip_btns = Vec::new();
         for (key, title) in [
             ("all", "All"),
@@ -169,11 +188,13 @@ impl BrowserPage {
         }));
 
         let tbl_scroll = gtk::ScrolledWindow::new();
+        tbl_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        tbl_scroll.set_propagate_natural_width(false);
         tbl_scroll.set_vexpand(true);
         tbl_scroll.set_child(Some(&cv));
         right.append(&tbl_scroll);
         right.append(&inspector.root);
-        widget.set_end_child(Some(&right));
+        widget.set_content(Some(&right));
 
         let page = Self {
             widget,
@@ -184,6 +205,7 @@ impl BrowserPage {
             win_provider,
             drive_dropdown,
             up_btn,
+            sidebar_toggle,
             folder_crumb,
             folder_listbox,
             search_entry,
@@ -203,6 +225,11 @@ impl BrowserPage {
         page.connect_signals(exp_btn);
         page.refresh();
         page
+    }
+
+    pub fn set_compact(&self, compact: bool) {
+        self.widget.set_collapsed(compact);
+        self.sidebar_toggle.set_visible(compact);
     }
 
     pub fn focus_search(&self) {
