@@ -25,12 +25,21 @@ struct BrowserLoadResult {
     rows: Vec<FileWithStatus>,
 }
 
-fn format_folder_pct(dup_count: u64, total_files: u64, pct: f64) -> (&'static str, &'static str, String) {
+fn format_folder_pct(
+    dup_count: u64,
+    total_files: u64,
+    dup_bytes: u64,
+    total_bytes: u64,
+    pct: f64,
+) -> (&'static str, &'static str, String) {
     if total_files == 0 {
         ("muted", "dc-folder-bar-unique", "Empty".to_string())
     } else if dup_count == 0 {
         ("unique", "dc-folder-bar-unique", "0% dup".to_string())
-    } else if dup_count >= total_files || pct >= 99.95 {
+    } else if (total_bytes > 0 && dup_bytes >= total_bytes)
+        || (total_bytes == 0 && dup_count >= total_files)
+        || pct >= 99.95
+    {
         ("exact", "dc-folder-bar-exact", "100% dup".to_string())
     } else if pct < 1.0 {
         ("media", "dc-folder-bar-media", "<1% dup".to_string())
@@ -382,8 +391,13 @@ impl BrowserPage {
 
         for f in children {
             let pct = f.dup_percent();
-            let (pill_kind, bar_cls, pill_text) =
-                format_folder_pct(f.dup_count, f.total_file_count, pct);
+            let (pill_kind, bar_cls, pill_text) = format_folder_pct(
+                f.dup_count,
+                f.total_file_count,
+                f.dup_bytes,
+                f.total_bytes,
+                pct,
+            );
 
             let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
             vbox.set_margin_top(6);
@@ -406,10 +420,10 @@ impl BrowserPage {
 
             let meta_txt = if f.dup_count > 0 {
                 format!(
-                    "{}/{} dupes · {}",
+                    "{} / {} · {} dupes",
+                    format_size(f.dup_bytes),
+                    format_size(f.total_bytes),
                     f.dup_count,
-                    f.total_file_count,
-                    format_size(f.total_bytes)
                 )
             } else {
                 format!(
@@ -441,15 +455,15 @@ impl BrowserPage {
             row.set_child(Some(&vbox));
             row.set_widget_name(&f.rel_path);
             row.set_tooltip_text(Some(&format!(
-                "{}: {:.1}% already exists ({}/{} files · {} exact, {} same media · {} of {})",
+                "{}: {:.1}% of storage already exists ({} of {} · {}/{} files · {} exact, {} same media)",
                 f.name,
                 pct,
+                format_size(f.dup_bytes),
+                format_size(f.total_bytes),
                 f.dup_count,
                 f.total_file_count,
                 f.exact_dup_count,
                 f.media_dup_count,
-                format_size(f.dup_bytes),
-                format_size(f.total_bytes),
             )));
             self.folder_listbox.append(&row);
         }
@@ -473,19 +487,25 @@ impl BrowserPage {
             .set_text(&format!("Showing {row_count} file(s) in {loc_lbl}"));
 
         let pct = summary.dup_percent();
-        let (pill_kind, bar_cls, pct_lbl) =
-            format_folder_pct(summary.dup_count, summary.total_files, pct);
+        let (pill_kind, bar_cls, pct_lbl) = format_folder_pct(
+            summary.dup_count,
+            summary.total_files,
+            summary.dup_bytes,
+            summary.total_bytes,
+            pct,
+        );
         if summary.total_files == 0 {
             update_status_pill(&self.summary_pill, "muted", Some("No files"));
         } else if summary.dup_count == 0 {
             update_status_pill(&self.summary_pill, "unique", Some("0% dup · All unique"));
         } else {
             let txt = format!(
-                "{} · {}/{} ({})",
+                "{} · {} / {} ({}/{})",
                 pct_lbl,
+                format_size(summary.dup_bytes),
+                format_size(summary.total_bytes),
                 summary.dup_count,
                 summary.total_files,
-                format_size(summary.dup_bytes)
             );
             update_status_pill(&self.summary_pill, pill_kind, Some(&txt));
         }

@@ -17,10 +17,10 @@ use drivecrawl::exporter::{
     export_check_report, export_duplicate_groups, export_file_rows, export_series_library_json,
 };
 use drivecrawl::media_parser::{classify_category, parse_media};
-use drivecrawl::models::{FileRecord, FileStatus, MatchKind, MediaInfo, ScanOptions};
+use drivecrawl::models::{FileRecord, FileStatus, JobStatus, MatchKind, MediaInfo, ScanOptions, TransferJob};
 use drivecrawl::rclone::{
-    annotate_remote_entries, parse_lsjson_entries, parse_rclone_json_log_line,
-    parse_remotes_output,
+    annotate_remote_entries, build_remote_tree, parse_lsjson_entries, parse_rclone_json_log_line,
+    parse_remotes_output, run_rclone_transfer,
 };
 use drivecrawl::sync::sync_unique_files;
 
@@ -650,7 +650,9 @@ fn test_folder_dup_percentages_range_seek_and_cache_invalidation() {
     assert_eq!(tv.exact_dup_count, 0);
     assert_eq!(tv.media_dup_count, 1);
     assert_eq!(tv.dup_bytes, 100);
-    assert!((tv.dup_percent() - 50.0).abs() < 0.01);
+    assert_eq!(tv.total_bytes, 220);
+    // Storage-based percentage: 100 / 220 = 45.45% (NOT 50% count!)
+    assert!((tv.dup_percent() - (100.0 / 220.0) * 100.0).abs() < 0.01);
 
     let tv2 = children.iter().find(|f| f.name == "TV2").unwrap();
     assert_eq!(tv2.total_file_count, 1);
@@ -661,13 +663,16 @@ fn test_folder_dup_percentages_range_seek_and_cache_invalidation() {
     assert_eq!(tv_sum.total_files, 2);
     assert_eq!(tv_sum.dup_count, 1);
     assert_eq!(tv_sum.dup_bytes, 100);
-    assert!((tv_sum.dup_percent() - 50.0).abs() < 0.01);
+    assert_eq!(tv_sum.total_bytes, 220);
+    assert!((tv_sum.dup_percent() - (100.0 / 220.0) * 100.0).abs() < 0.01);
 
     let root_sum = db.get_folder_summary(Some(drv_a.id), "", false, true, false);
     assert_eq!(root_sum.total_files, 5);
     assert_eq!(root_sum.dup_count, 2);
     assert_eq!(root_sum.dup_bytes, 300);
-    assert!((root_sum.dup_percent() - 40.0).abs() < 0.01);
+    assert_eq!(root_sum.total_bytes, 650);
+    // Storage-based percentage: 300 / 650 = 46.15% (NOT 40% count!)
+    assert!((root_sum.dup_percent() - (300.0 / 650.0) * 100.0).abs() < 0.01);
 
     // Recursive B-tree range seek on "TV" must NOT match sibling "TV2"
     let tv_files = db.query_files(
@@ -732,6 +737,121 @@ fn test_folder_dup_percentages_range_seek_and_cache_invalidation() {
     let backup_after = children_after.iter().find(|f| f.name == "Backup").unwrap();
     assert_eq!(backup_after.dup_count, 0);
     assert!((backup_after.dup_percent() - 0.0).abs() < 0.01);
+}
+
+#[test]
+fn test_remote_tree_recursive_storage_pct_cache_and_min_size() {
+    let tmp = TempDir::new().unwrap();
+    let db = CatalogDB::open(Some(&tmp.path().join("catalog.db"))).unwrap();
+
+    let drv_dir = tmp.path().join("anime_drv1");
+    make_file(&drv_dir.join("Shows/Show.S01E01.720p.mkv"), &[b'v'; 500]);
+    make_file(&drv_dir.join("Mirror/Exact.iso"), &[b'e'; 1000]);
+
+    let (files, _) = crawl_path::<fn(_)>(
+        &drv_dir,
+        "AnimeDrive1",
+        &ScanOptions::new(false),
+        None,
+        None,
+    )
+    .unwrap();
+    db.save_scan(
+        "AnimeDrive1",
+        &drv_dir.to_string_lossy(),
+        "UUID-ANIME-1",
+        "exfat",
+        10_000_000,
+        5_000_000,
+        &files,
+        true,
+    )
+    .unwrap();
+
+    let recursive_lsjson = r#"[
+        {"Path":"Anime","Name":"Anime","Size":-1,"ModTime":"2026-12-17T00:00:00Z","IsDir":true},
+        {"Path":"Anime/ShowA","Name":"ShowA","Size":-1,"ModTime":"2026-12-17T00:00:00Z","IsDir":true},
+        {"Path":"Anime/ShowA/Show.S01E01.1080p.mkv","Name":"Show.S01E01.1080p.mkv","Size":9000,"ModTime":"2026-12-17T00:00:00Z","IsDir":false},
+        {"Path":"Anime/ShowA/Show.S01E01.srt","Name":"Show.S01E01.srt","Size":500,"ModTime":"2026-12-17T00:00:00Z","IsDir":false},
+        {"Path":"Anime/ShowA/info.nfo","Name":"info.nfo","Size":500,"ModTime":"2026-12-17T00:00:00Z","IsDir":false},
+        {"Path":"Backup","Name":"Backup","Size":-1,"ModTime":"2026-12-17T00:00:00Z","IsDir":true},
+        {"Path":"Backup/Exact.iso","Name":"Exact.iso","Size":1000,"ModTime":"2026-12-17T00:00:00Z","IsDir":false},
+        {"Path":"Fresh","Name":"Fresh","Size":-1,"ModTime":"2026-12-17T00:00:00Z","IsDir":true},
+        {"Path":"Fresh/Movie.2025.mkv","Name":"Movie.2025.mkv","Size":10000000,"ModTime":"2026-12-17T00:00:00Z","IsDir":false},
+        {"Path":"Fresh/sample.txt","Name":"sample.txt","Size":2048,"ModTime":"2026-12-17T00:00:00Z","IsDir":false}
+    ]"#;
+    let raw = parse_lsjson_entries("dropbox", "", recursive_lsjson).unwrap();
+    let tree = build_remote_tree("dropbox", "2026-12-17 14:00".into(), raw.clone(), &db, false, true);
+
+    let root_children = tree.children("");
+    assert_eq!(root_children.len(), 3);
+
+    let anime = root_children.iter().find(|e| e.name == "Anime").unwrap();
+    assert_eq!(anime.total_files, 3);
+    assert_eq!(anime.dup_files, 1);
+    assert_eq!(anime.dup_bytes, 9000);
+    assert_eq!(anime.size_bytes, 10000);
+    // Storage-based percentage: 9000 / 10000 = 90.0% (even though 1/3 files = 33.3%!)
+    assert!((anime.dup_percent() - 90.0).abs() < 0.01);
+    assert_eq!(anime.matched_drive_labels(), vec!["AnimeDrive1".to_string()]);
+
+    let backup = root_children.iter().find(|e| e.name == "Backup").unwrap();
+    assert!((backup.dup_percent() - 100.0).abs() < 0.01);
+    assert_eq!(backup.exact_dup_files, 1);
+
+    let fresh = root_children.iter().find(|e| e.name == "Fresh").unwrap();
+    assert_eq!(fresh.total_files, 2);
+    assert!((fresh.dup_percent() - 0.0).abs() < 0.01);
+
+    assert_eq!(tree.files_under("Anime").len(), 3);
+    let anime_sum = tree.summary("Anime");
+    assert_eq!(anime_sum.dup_bytes, 9000);
+    assert_eq!(anime_sum.total_bytes, 10000);
+    assert!((anime_sum.dup_percent() - 90.0).abs() < 0.01);
+
+    // SQLite remote_cache round-trip
+    db.save_remote_cache("dropbox", "2026-12-17 14:00", &raw).unwrap();
+    let (cached_ts, cached_entries) = db.load_remote_cache("dropbox").unwrap();
+    assert_eq!(cached_ts, "2026-12-17 14:00");
+    let rebuilt = build_remote_tree("dropbox", cached_ts, cached_entries, &db, false, true);
+    let rebuilt_anime = rebuilt.children("").iter().find(|e| e.name == "Anime").unwrap();
+    assert!((rebuilt_anime.dup_percent() - 90.0).abs() < 0.01);
+
+    // Min file size (< 5 MB) settings persistence + single-file transfer skip
+    let mut s = db.get_settings();
+    assert!(!s.rclone_skip_small_files);
+    assert_eq!(s.rclone_min_size_mb, 5);
+    s.rclone_skip_small_files = true;
+    db.save_settings(&s).unwrap();
+    let s2 = db.get_settings();
+    assert!(s2.rclone_skip_small_files);
+    assert_eq!(s2.rclone_min_size_bytes(), 5 * 1024 * 1024);
+
+    let mut small_job = TransferJob {
+        id: "t-small".into(),
+        remote_spec: "dropbox:".into(),
+        remote_path: "Fresh/sample.txt".into(),
+        is_dir: false,
+        local_dest: tmp.path().join("sample.txt").to_string_lossy().to_string(),
+        size_bytes: 2048,
+        status: JobStatus::Queued,
+        progress: Default::default(),
+        error: String::new(),
+        matched_drives: Vec::new(),
+        indexed_count: 0,
+    };
+    run_rclone_transfer(
+        &mut small_job,
+        4,
+        "",
+        None,
+        s2.rclone_min_size_bytes(),
+        false,
+        None::<fn(&TransferJob)>,
+        None,
+    )
+    .unwrap();
+    assert_eq!(small_job.status, JobStatus::Skipped);
 }
 
 #[allow(dead_code)]

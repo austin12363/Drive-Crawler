@@ -208,6 +208,9 @@ pub enum CloudSubcommands {
         bwlimit: String,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         auto_index: bool,
+        /// Exempt files smaller than this size in MB from transfer (overrides saved setting).
+        #[arg(long)]
+        min_size_mb: Option<u32>,
     },
 }
 
@@ -347,9 +350,15 @@ pub fn run_cli(cli: Cli) -> Result<i32> {
                 transfers,
                 bwlimit,
                 auto_index,
+                min_size_mb,
             } => {
                 let (remote, subpath) = split_remote_spec(&remote_spec)?;
                 let s = db.get_settings();
+                let min_size_bytes = match min_size_mb {
+                    Some(0) => 0,
+                    Some(mb) => mb as u64 * 1024 * 1024,
+                    None => s.rclone_min_size_bytes(),
+                };
                 let eff_bw = if bwlimit.is_empty() {
                     s.rclone_bwlimit.clone()
                 } else {
@@ -375,6 +384,15 @@ pub fn run_cli(cli: Cli) -> Result<i32> {
                     if let Some(pos) = siblings.iter().position(|x| x.name == target_name) {
                         is_dir = siblings[pos].is_dir;
                         size_bytes = siblings[pos].size_bytes;
+                        if !is_dir && min_size_bytes > 0 && size_bytes < min_size_bytes {
+                            println!(
+                                "Skipped '{}' — size {} is below minimum threshold ({}).",
+                                siblings[pos].name,
+                                format_size(size_bytes),
+                                format_size(min_size_bytes)
+                            );
+                            return Ok(0);
+                        }
                         if !is_dir && skip_existing {
                             annotate_remote_entries(
                                 &db,
@@ -454,6 +472,7 @@ pub fn run_cli(cli: Cli) -> Result<i32> {
                     } else {
                         Some(&exclude_rels)
                     },
+                    min_size_bytes,
                     dry_run,
                     Some(|j: &TransferJob| {
                         eprint!(

@@ -103,10 +103,12 @@ pub struct FolderRecord {
 
 impl FolderRecord {
     pub fn dup_percent(&self) -> f64 {
-        if self.total_file_count == 0 {
-            0.0
-        } else {
+        if self.total_bytes > 0 {
+            ((self.dup_bytes as f64 / self.total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+        } else if self.total_file_count > 0 {
             ((self.dup_count as f64 / self.total_file_count as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
         }
     }
 }
@@ -123,10 +125,12 @@ pub struct FolderSummary {
 
 impl FolderSummary {
     pub fn dup_percent(&self) -> f64 {
-        if self.total_files == 0 {
-            0.0
-        } else {
+        if self.total_bytes > 0 {
+            ((self.dup_bytes as f64 / self.total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+        } else if self.total_files > 0 {
             ((self.dup_count as f64 / self.total_files as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
         }
     }
 }
@@ -498,10 +502,35 @@ pub struct RemoteEntry {
     pub media: MediaInfo,
     pub status: FileStatus,
     pub matches: Vec<MatchEntry>,
+    #[serde(default)]
+    pub total_files: u64,
+    #[serde(default)]
+    pub dup_files: u64,
+    #[serde(default)]
+    pub exact_dup_files: u64,
+    #[serde(default)]
+    pub media_dup_files: u64,
+    #[serde(default)]
+    pub dup_bytes: u64,
+    #[serde(default)]
+    pub matched_drives_summary: Vec<String>,
 }
 
 impl RemoteEntry {
+    pub fn dup_percent(&self) -> f64 {
+        if self.size_bytes > 0 {
+            ((self.dup_bytes as f64 / self.size_bytes as f64) * 100.0).clamp(0.0, 100.0)
+        } else if self.total_files > 0 {
+            ((self.dup_files as f64 / self.total_files as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        }
+    }
+
     pub fn matched_drive_labels(&self) -> Vec<String> {
+        if self.is_dir && !self.matched_drives_summary.is_empty() {
+            return self.matched_drives_summary.clone();
+        }
         let mut out = Vec::new();
         for m in &self.matches {
             if !out.contains(&m.file.drive_label) {

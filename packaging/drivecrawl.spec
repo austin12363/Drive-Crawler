@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           drivecrawl
-Version:        3.3.0
+Version:        3.4.0
 Release:        1%{?dist}
 Summary:        Native GNOME GTK4 + Libadwaita media drive catalog, deduplicator, and rclone sync tool
 
@@ -58,6 +58,11 @@ install -Dpm 0644 packaging/drivecrawl-symbolic.svg %{buildroot}%{_datadir}/icon
 %{_datadir}/icons/hicolor/symbolic/apps/drivecrawl-symbolic.svg
 
 %changelog
+* Thu Dec 17 2026 DriveCrawl Maintainers <maintainers@drivecrawl.invalid> - 3.4.0-1
+- Add recursive rclone remote scanning (--recursive --fast-list --no-mimetype) with SQLite remote_cache and instant folder browsing
+- Switch per-folder duplicate percentages and progress bars across Browser and Cloud pages to storage/bytes-based calculations
+- Add configurable small-file transfer exemption (< 5 MB default) in Cloud sidebar, Preferences, rclone copy --min-size, and CLI --min-size-mb
+
 * Thu Dec 17 2026 DriveCrawl Maintainers <maintainers@drivecrawl.invalid> - 3.3.0-1
 - Add precomputed CatalogDupIndex + B-tree range seek recursive queries and non-blocking async BrowserPage loading for instant folder navigation
 - Display per-folder duplicate percentages, color-coded percentage pills, 4px progress bars, and folder summary bar

@@ -469,6 +469,17 @@ pub fn show_preferences_dialog(
         .title("Skip Cloud Files Already on Any Drive")
         .active(settings.rclone_skip_dupes)
         .build();
+    let rc_skip_small_row = adw::SwitchRow::builder()
+        .title("Skip Small Files During Cloud Transfers")
+        .subtitle("Exempt files smaller than the minimum size below from rclone transfers")
+        .active(settings.rclone_skip_small_files)
+        .build();
+    let rc_min_size_row = adw::SpinRow::with_range(1.0, 1000.0, 1.0);
+    rc_min_size_row.set_title("Minimum Cloud Transfer File Size (MB)");
+    rc_min_size_row.set_subtitle(
+        "Default 5 MB — skips small metadata, sample, and thumbnail files",
+    );
+    rc_min_size_row.set_value(settings.rclone_min_size_mb.max(1) as f64);
     let rc_index_row = adw::SwitchRow::builder()
         .title("Auto-Index Downloaded Files")
         .active(settings.rclone_auto_index)
@@ -476,6 +487,8 @@ pub fn show_preferences_dialog(
     rc_grp.add(&xfers_row);
     rc_grp.add(&bw_row);
     rc_grp.add(&rc_skip_row);
+    rc_grp.add(&rc_skip_small_row);
+    rc_grp.add(&rc_min_size_row);
     rc_grp.add(&rc_index_row);
     cloud_page.add(&rc_grp);
     dialog.add(&cloud_page);
@@ -498,6 +511,8 @@ pub fn show_preferences_dialog(
             rclone_bwlimit: bw_row.text().trim().to_string(),
             rclone_skip_dupes: rc_skip_row.is_active(),
             rclone_auto_index: rc_index_row.is_active(),
+            rclone_skip_small_files: rc_skip_small_row.is_active(),
+            rclone_min_size_mb: (rc_min_size_row.value() as u32).max(1),
         };
         let _ = db.save_settings(&updated);
         on_saved(updated);

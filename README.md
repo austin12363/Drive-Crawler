@@ -29,8 +29,8 @@ Automatically groups TV episodes across all cataloged drives by series and seaso
 
 ![DriveCrawl TV & Movies Library](docs/screenshots/library.png)
 
-### File & Folder Browser (Instant Cached Tree & Duplicate Percentages)
-Browse folder trees with **precomputed per-folder duplicate percentages** (`0% dup` / `64% dup` / `100% dup`) + visual progress bars on every folder, non-blocking async loading, instant **SQLite FTS5** search, filter pills (`TV Shows`, `Movies`, `Duplicates`, `Exact`, `Same Media`, `Unique`), quality tags, and per-file cross-drive inspector.
+### File & Folder Browser (Instant Cached Tree & Storage Duplicate Percentages)
+Browse folder trees with **precomputed storage-based duplicate percentages** (`0% dup` / `64% dup` / `100% dup` by bytes) + visual progress bars on every folder, non-blocking async loading, instant **SQLite FTS5** search, filter pills (`TV Shows`, `Movies`, `Duplicates`, `Exact`, `Same Media`, `Unique`), quality tags, and per-file cross-drive inspector.
 
 ![DriveCrawl File Browser](docs/screenshots/browser.png)
 
@@ -44,8 +44,8 @@ Review grouped exact and smart-media duplicates, compare bit-for-bit identity wi
 
 ![DriveCrawl Duplicates](docs/screenshots/duplicates.png)
 
-### Cloud Transfers via Rclone
-Browse configured `rclone` remotes (`gdrive:`, `onedrive:`, `sftp:`, `s3:`, etc.) annotated against your local drives before downloading, skip existing duplicates, and queue background transfers with live speed/ETA tracking.
+### Cloud Transfers via Rclone (Recursive Cached Scan & `< 5 MB` Exemption)
+Recursively index configured `rclone` remotes (`gdrive:`, `dropbox:`, `onedrive:`, `sftp:`, `s3:`, etc.) into an offline SQLite cache, inspect storage-based duplicate percentages on every cloud folder, search all nested files instantaneously, exempt small files (`< 5 MB` default, configurable in Preferences), and queue background transfers with live speed/ETA tracking.
 
 ![DriveCrawl Cloud Rclone](docs/screenshots/cloud.png)
 
@@ -70,7 +70,7 @@ Built with `adw::Breakpoint`, collapsible `adw::OverlaySplitView` sidebars, wrap
 - **TV Series & Missing Episode Tracker**: Aggregates seasons across all drives to surface missing episodes (`S01E02` missing between `E01` and `E03`, etc.) and duplicate episode copies.
 - **Copy-Unique Deduplicated Sync**: Copy only `Unique` files from a source drive/folder into an archive drive without transferring duplicates.
 - **BLAKE3 Verification & Safe Cleanup**: On-demand full-file BLAKE3 and 64KB Head+Mid+Tail fingerprints, plus Quarantine (`~/.local/share/drivecrawl/quarantine`), system Trash, and confirmed deletion with automatic companion subtitle handling.
-- **Rclone Cloud Browser & Transfer Queue**: Annotate remote folders against local drives, deep-check remote folders recursively, skip duplicates (`--exclude-from`), cap bandwidth (`--bwlimit`), and auto-index completed downloads.
+- **Rclone Cloud Browser & Transfer Queue**: Recursively index remote folders with `lsjson --recursive --fast-list`, cache trees in SQLite for instant navigation, view storage-based folder duplicate %, skip duplicates (`--exclude-from`), exempt small files (`< 5 MB` default via `--min-size`), cap bandwidth (`--bwlimit`), and auto-index completed downloads.
 - **Native Adaptive GNOME HIG, Global Menu & Icons**: Full GTK4 + Libadwaita dark/light adaptive UI (`adw::Breakpoint`, collapsible `adw::OverlaySplitView`, bottom mobile bar, desktop `adw::ViewSwitcher`, `.desktop` launcher, full-color + symbolic SVG icons) resizable cleanly down to `360px` mobile width, plus D-Bus Global Menu export (`_File`, `_Edit`, `_View`, `_Help` via `org.gtk.Menus` / `org.gtk.Actions`) with native keyboard shortcuts (`Ctrl+N`, `Ctrl+K`, `Ctrl+R`, `Ctrl+E`, `Ctrl+F`, `Ctrl+1..6`, `Ctrl+,`, `Ctrl+?`, `Ctrl+Q`).
 
 ---
@@ -81,14 +81,14 @@ Grab the latest pre-built binaries and packages from the [**Releases Page**](htt
 
 ### Fedora Linux (`.rpm`)
 ```bash
-sudo dnf install ./drivecrawl-3.3.0-1.fc45.x86_64.rpm
+sudo dnf install ./drivecrawl-3.4.0-1.fc45.x86_64.rpm
 ```
 This installs `/usr/bin/drivecrawl`, the GNOME application menu launcher (`drivecrawl.desktop`), and SVG icons.
 
 ### Portable Linux x86\_64 Archive (`.tar.gz`)
 ```bash
-tar -xzf drivecrawl-v3.3.0-linux-x86_64.tar.gz
-./drivecrawl-v3.3.0-linux-x86_64/drivecrawl
+tar -xzf drivecrawl-v3.4.0-linux-x86_64.tar.gz
+./drivecrawl-v3.4.0-linux-x86_64/drivecrawl
 ```
 *(Requires system runtime libraries `gtk4`, `libadwaita`, `sqlite-libs`, and optionally `rclone` for cloud transfers.)*
 
@@ -143,7 +143,7 @@ cargo build --release
 ### Build `.rpm` Package Locally
 ```bash
 bash scripts/build-rpm.sh
-# Outputs: dist/drivecrawl-3.3.0-1.fc*.x86_64.rpm and dist/drivecrawl-3.3.0-1.fc*.src.rpm
+# Outputs: dist/drivecrawl-3.4.0-1.fc*.x86_64.rpm and dist/drivecrawl-3.4.0-1.fc*.src.rpm
 ```
 
 ---
@@ -153,8 +153,8 @@ bash scripts/build-rpm.sh
 Pushing a version tag (`v*`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which runs all Rust release tests, builds the Fedora `x86_64` `.rpm`, `.src.rpm`, portable `.tar.gz`, and `SHA256SUMS.txt`, and publishes a GitHub Release automatically:
 
 ```bash
-git tag v3.3.0
-git push origin v3.3.0
+git tag v3.4.0
+git push origin v3.4.0
 ```
 
 ## License

@@ -12,7 +12,7 @@ use crate::media_parser::normalize_title;
 use crate::models::{
     CategoryBreakdown, DriveRecord, DuplicateGroup, EpisodeEntry, FileRecord, FileStatus,
     FileWithStatus, FolderRecord, FolderSummary, MatchEntry, MatchKind, MediaInfo, MountedDrive,
-    MovieSummary, SeasonSummary, SeriesSummary, StorageStats,
+    MovieSummary, RemoteEntry, SeasonSummary, SeriesSummary, StorageStats,
 };
 
 const SCHEMA_VERSION: &str = "3";
@@ -26,6 +26,12 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS remote_cache (
+    remote TEXT PRIMARY KEY,
+    scanned_at TEXT NOT NULL,
+    entries_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS drives (
@@ -301,6 +307,8 @@ impl CatalogDB {
             rclone_bwlimit: map.get("rclone_bwlimit").cloned().unwrap_or_default(),
             rclone_skip_dupes: get_bool("rclone_skip_dupes", true),
             rclone_auto_index: get_bool("rclone_auto_index", true),
+            rclone_skip_small_files: get_bool("rclone_skip_small_files", false),
+            rclone_min_size_mb: get_u32("rclone_min_size_mb", 5),
         }
     }
 
@@ -315,8 +323,13 @@ impl CatalogDB {
             ("rclone_bwlimit", s.rclone_bwlimit.trim()),
             ("rclone_skip_dupes", if s.rclone_skip_dupes { "1" } else { "0" }),
             ("rclone_auto_index", if s.rclone_auto_index { "1" } else { "0" }),
+            (
+                "rclone_skip_small_files",
+                if s.rclone_skip_small_files { "1" } else { "0" },
+            ),
         ];
         let xfers_str = s.rclone_transfers.max(1).to_string();
+        let min_mb_str = s.rclone_min_size_mb.max(1).to_string();
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -329,10 +342,52 @@ impl CatalogDB {
                 stmt.execute(params![k, v])?;
             }
             stmt.execute(params!["rclone_transfers", xfers_str])?;
+            stmt.execute(params!["rclone_min_size_mb", min_mb_str])?;
         }
         tx.commit()?;
         self.invalidate_dup_cache();
         Ok(())
+    }
+
+    pub fn save_remote_cache(
+        &self,
+        remote: &str,
+        scanned_at: &str,
+        entries: &[RemoteEntry],
+    ) -> Result<()> {
+        let stripped: Vec<RemoteEntry> = entries
+            .iter()
+            .map(|e| {
+                let mut c = e.clone();
+                c.matches.clear();
+                c.matched_drives_summary.clear();
+                c
+            })
+            .collect();
+        let json = serde_json::to_string(&stripped)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO remote_cache(remote, scanned_at, entries_json) VALUES(?1, ?2, ?3)
+             ON CONFLICT(remote) DO UPDATE SET scanned_at = excluded.scanned_at, entries_json = excluded.entries_json",
+            params![remote, scanned_at, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_remote_cache(&self, remote: &str) -> Option<(String, Vec<RemoteEntry>)> {
+        let (scanned_at, json): (String, String) = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT scanned_at, entries_json FROM remote_cache WHERE remote = ?1",
+                params![remote],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()?
+        };
+        let entries: Vec<RemoteEntry> = serde_json::from_str(&json).ok()?;
+        Some((scanned_at, entries))
     }
 
     // ------------------------------------------------------------------

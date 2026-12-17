@@ -1,10 +1,11 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use chrono::Local;
 use gtk4 as gtk;
 use gtk::{gio, glib, pango, prelude::*};
 use libadwaita as adw;
@@ -13,19 +14,23 @@ use adw::prelude::*;
 use crate::db::CatalogDB;
 use crate::drives::list_mounted_drives;
 use crate::gui::models::RemoteEntryData;
-use crate::gui::style::{gtk_icon_for_file, gtk_icon_for_remote, make_status_pill, update_status_pill};
+use crate::gui::style::{
+    gtk_icon_for_file, gtk_icon_for_remote, make_status_pill, update_status_pill,
+};
 use crate::models::{
-    format_size, FileStatus, JobStatus, MountedDrive, RcloneRemote, RemoteEntry, TransferJob,
+    format_size, FileStatus, FolderSummary, JobStatus, MountedDrive, RcloneRemote, RemoteEntry,
+    TransferJob,
 };
 use crate::rclone::{
-    annotate_remote_entries, check_remote_folder_dupes, index_downloaded_path,
-    is_rclone_installed, list_remote_path, list_remotes, run_rclone_transfer,
+    build_remote_tree, check_remote_folder_dupes, index_downloaded_path, is_rclone_installed,
+    list_remote_path_streaming, list_remotes, run_rclone_transfer, RemoteTree,
 };
 
 enum ListWorkerMsg {
     Remotes(Vec<RcloneRemote>),
-    Entries(Vec<RemoteEntry>, String, String),
-    FolderCheck(String, Vec<RemoteEntry>),
+    ScanProgress(usize, String),
+    TreeReady(RemoteTree, String),
+    ScanCancelled,
     Err(String),
 }
 
@@ -34,6 +39,30 @@ enum TransferMsg {
     Finished(TransferJob),
 }
 
+fn format_cloud_pct(
+    dup_files: u64,
+    total_files: u64,
+    dup_bytes: u64,
+    total_bytes: u64,
+    pct: f64,
+) -> (&'static str, &'static str, String) {
+    if total_files == 0 {
+        ("muted", "dc-folder-bar-unique", "Empty".to_string())
+    } else if dup_files == 0 {
+        ("unique", "dc-folder-bar-unique", "0% dup".to_string())
+    } else if (total_bytes > 0 && dup_bytes >= total_bytes)
+        || (total_bytes == 0 && dup_files >= total_files)
+        || pct >= 99.95
+    {
+        ("exact", "dc-folder-bar-exact", "100% dup".to_string())
+    } else if pct < 1.0 {
+        ("media", "dc-folder-bar-media", "<1% dup".to_string())
+    } else {
+        ("media", "dc-folder-bar-media", format!("{pct:.0}% dup"))
+    }
+}
+
+#[derive(Clone)]
 pub struct CloudPage {
     pub widget: gtk::Box,
     db: CatalogDB,
@@ -48,11 +77,17 @@ pub struct CloudPage {
     dest_dropdown: gtk::DropDown,
     dest_entry: gtk::Entry,
     skip_dupes_switch: gtk::Switch,
+    skip_small_lbl: gtk::Label,
+    skip_small_switch: gtk::Switch,
     auto_index_switch: gtk::Switch,
     crumb_lbl: gtk::Label,
     up_btn: gtk::Button,
-    deep_check_btn: gtk::Button,
+    rescan_btn: gtk::Button,
+    cancel_scan_btn: gtk::Button,
     search_entry: gtk::SearchEntry,
+    summary_lbl: gtk::Label,
+    summary_pill: gtk::Label,
+    summary_bar: gtk::ProgressBar,
     status_lbl: gtk::Label,
     store: gio::ListStore,
     insp_title: gtk::Label,
@@ -63,6 +98,7 @@ pub struct CloudPage {
     cancel_btn: gtk::Button,
     remotes_cache: Rc<RefCell<Vec<RcloneRemote>>>,
     mounted_cache: Rc<RefCell<Vec<MountedDrive>>>,
+    trees_cache: Rc<RefCell<HashMap<String, RemoteTree>>>,
     current_remote: Rc<RefCell<String>>,
     current_subpath: Rc<RefCell<String>>,
     entries_cache: Rc<RefCell<Vec<RemoteEntry>>>,
@@ -73,7 +109,10 @@ pub struct CloudPage {
     active_job: Rc<RefCell<Option<TransferJob>>>,
     history_jobs: Rc<RefCell<Vec<TransferJob>>>,
     cancel_flag: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+    scan_cancel_flag: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+    scan_gen: Rc<Cell<u64>>,
     suppress_dd: Rc<Cell<bool>>,
+    suppress_switches: Rc<Cell<bool>>,
     chip_btns: Vec<(&'static str, gtk::ToggleButton)>,
 }
 
@@ -87,7 +126,7 @@ impl CloudPage {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
 
         let banner = adw::Banner::builder()
-            .title("rclone check ready")
+            .title("rclone recursive scan ready")
             .revealed(false)
             .build();
         widget.append(&banner);
@@ -95,7 +134,7 @@ impl CloudPage {
         let status_overlay = adw::StatusPage::builder()
             .icon_name("folder-remote-symbolic")
             .title("Cloud Transfers via Rclone")
-            .description("Browse rclone remotes and compare files against your cataloged hard drives before downloading.")
+            .description("Browse rclone remotes recursively, see folder duplicate %, and compare files against your cataloged hard drives before downloading.")
             .visible(false)
             .vexpand(true)
             .build();
@@ -127,7 +166,7 @@ impl CloudPage {
 
         let rem_scroll = gtk::ScrolledWindow::new();
         rem_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        rem_scroll.set_min_content_height(150);
+        rem_scroll.set_min_content_height(130);
         rem_scroll.set_vexpand(true);
         let remotes_list = gtk::ListBox::new();
         remotes_list.add_css_class("navigation-sidebar");
@@ -176,6 +215,7 @@ impl CloudPage {
         let skip_lbl = gtk::Label::new(Some("Skip Existing Dupes"));
         skip_lbl.set_hexpand(true);
         skip_lbl.set_xalign(0.0);
+        skip_lbl.set_ellipsize(pango::EllipsizeMode::End);
         let skip_dupes_switch = gtk::Switch::new();
         skip_dupes_switch.set_active(settings.rclone_skip_dupes);
         skip_dupes_switch.set_valign(gtk::Align::Center);
@@ -183,10 +223,29 @@ impl CloudPage {
         skip_row.append(&skip_dupes_switch);
         sidebar.append(&skip_row);
 
+        let small_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let skip_small_lbl = gtk::Label::new(Some(&format!(
+            "Skip Files < {} MB",
+            settings.rclone_min_size_mb.max(1)
+        )));
+        skip_small_lbl.set_hexpand(true);
+        skip_small_lbl.set_xalign(0.0);
+        skip_small_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        skip_small_lbl.set_tooltip_text(Some(
+            "Exempt files smaller than this threshold from rclone transfers (configurable in Preferences)",
+        ));
+        let skip_small_switch = gtk::Switch::new();
+        skip_small_switch.set_active(settings.rclone_skip_small_files);
+        skip_small_switch.set_valign(gtk::Align::Center);
+        small_row.append(&skip_small_lbl);
+        small_row.append(&skip_small_switch);
+        sidebar.append(&small_row);
+
         let idx_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let idx_lbl = gtk::Label::new(Some("Auto-Index Downloads"));
         idx_lbl.set_hexpand(true);
         idx_lbl.set_xalign(0.0);
+        idx_lbl.set_ellipsize(pango::EllipsizeMode::End);
         let auto_index_switch = gtk::Switch::new();
         auto_index_switch.set_active(settings.rclone_auto_index);
         auto_index_switch.set_valign(gtk::Align::Center);
@@ -196,7 +255,7 @@ impl CloudPage {
 
         main_split.set_sidebar(Some(&sidebar));
 
-        // Right Area: Navigation bar + Remote table + Inspector + Transfer Queue
+        // Right Area: Navigation bar + Summary + Remote table + Inspector + Transfer Queue
         let right = gtk::Box::new(gtk::Orientation::Vertical, 8);
         right.set_margin_top(10);
         right.set_margin_bottom(10);
@@ -236,9 +295,16 @@ impl CloudPage {
             .max_children_per_line(4)
             .build();
 
-        let deep_check_btn = gtk::Button::with_label("Deep Check Folder");
-        deep_check_btn.set_sensitive(false);
-        action_flow.append(&deep_check_btn);
+        let rescan_btn = gtk::Button::with_label("Rescan Remote");
+        rescan_btn.set_tooltip_text(Some(
+            "Recursively re-index all folders and files from this rclone remote",
+        ));
+        rescan_btn.set_sensitive(false);
+        action_flow.append(&rescan_btn);
+
+        let cancel_scan_btn = gtk::Button::with_label("Cancel Scan");
+        cancel_scan_btn.set_visible(false);
+        action_flow.append(&cancel_scan_btn);
 
         let select_new_btn = gtk::Button::with_label("Select All New");
         action_flow.append(&select_new_btn);
@@ -249,7 +315,9 @@ impl CloudPage {
         right.append(&action_flow);
 
         let search_entry = gtk::SearchEntry::new();
-        search_entry.set_placeholder_text(Some("Filter remote files…"));
+        search_entry.set_placeholder_text(Some(
+            "Search all recursive files in current folder…",
+        ));
         search_entry.set_hexpand(true);
         right.append(&search_entry);
 
@@ -266,6 +334,7 @@ impl CloudPage {
             ("all", "All"),
             ("new", "New Only"),
             ("dupe", "On Drives"),
+            ("flat", "All Files"),
         ] {
             let b = gtk::ToggleButton::with_label(lbl);
             b.add_css_class("dc-chip");
@@ -278,8 +347,33 @@ impl CloudPage {
 
         let status_lbl = gtk::Label::new(Some("Ready"));
         status_lbl.add_css_class("dim-label");
+        status_lbl.set_ellipsize(pango::EllipsizeMode::End);
         filter_row.append(&status_lbl);
         right.append(&filter_row);
+
+        // Cloud Folder Duplicate % Summary Card
+        let summary_card = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        summary_card.add_css_class("dc-folder-summary");
+
+        let summary_top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let summary_lbl = gtk::Label::new(Some("Select a remote on the left to scan recursively."));
+        summary_lbl.set_xalign(0.0);
+        summary_lbl.set_hexpand(true);
+        summary_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        summary_lbl.add_css_class("dim-label");
+        summary_top.append(&summary_lbl);
+
+        let summary_pill = make_status_pill("muted", Some("Idle"));
+        summary_pill.set_ellipsize(pango::EllipsizeMode::End);
+        summary_top.append(&summary_pill);
+        summary_card.append(&summary_top);
+
+        let summary_bar = gtk::ProgressBar::new();
+        summary_bar.add_css_class("dc-folder-bar");
+        summary_bar.add_css_class("dc-folder-bar-unique");
+        summary_bar.set_fraction(0.0);
+        summary_card.append(&summary_bar);
+        right.append(&summary_card);
 
         // RemoteEntryData ColumnView
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
@@ -326,7 +420,7 @@ impl CloudPage {
             });
         }
         let c_cb = gtk::ColumnViewColumn::new(Some("Queue"), Some(f_cb));
-        c_cb.set_fixed_width(58);
+        c_cb.set_fixed_width(56);
         col_view.append_column(&c_cb);
 
         // Col 2: Name + icon
@@ -362,6 +456,7 @@ impl CloudPage {
                 e.is_dir,
             )));
             lb.set_text(&e.name);
+            bx.set_tooltip_text(Some(&e.path));
         });
         let c_name = gtk::ColumnViewColumn::new(Some("Remote File / Folder"), Some(f_name));
         c_name.set_expand(true);
@@ -381,40 +476,69 @@ impl CloudPage {
             let boxed = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
             let e = &boxed.borrow::<RemoteEntryData>().entry;
             lb.set_text(&if e.is_dir {
-                "Folder".to_string()
+                format!("{} · {}f", format_size(e.size_bytes), e.total_files)
             } else {
                 format_size(e.size_bytes)
             });
         });
         let c_sz = gtk::ColumnViewColumn::new(Some("Size"), Some(f_sz));
-        c_sz.set_fixed_width(95);
+        c_sz.set_fixed_width(115);
         col_view.append_column(&c_sz);
 
-        // Col 4: Catalog Status
+        // Col 4: Catalog Status / Folder Duplicate % + Progress Bar
         let f_st = gtk::SignalListItemFactory::new();
         f_st.connect_setup(|_, obj| {
             let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
-            item.set_child(Some(&make_status_pill("new", None)));
+            let bx = gtk::Box::new(gtk::Orientation::Vertical, 3);
+            bx.set_valign(gtk::Align::Center);
+            let pill = make_status_pill("new", None);
+            let bar = gtk::ProgressBar::new();
+            bar.add_css_class("dc-folder-bar");
+            bar.set_visible(false);
+            bx.append(&pill);
+            bx.append(&bar);
+            item.set_child(Some(&bx));
         });
         f_st.connect_bind(|_, obj| {
             let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
-            let pill = item.child().and_downcast::<gtk::Label>().unwrap();
+            let bx = item.child().and_downcast::<gtk::Box>().unwrap();
+            let pill = bx.first_child().and_downcast::<gtk::Label>().unwrap();
+            let bar = bx.last_child().and_downcast::<gtk::ProgressBar>().unwrap();
             let boxed = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
             let e = &boxed.borrow::<RemoteEntryData>().entry;
-            let k = if e.is_dir {
-                "dir"
+            for cls in [
+                "dc-folder-bar-exact",
+                "dc-folder-bar-media",
+                "dc-folder-bar-unique",
+            ] {
+                bar.remove_css_class(cls);
+            }
+            if e.is_dir {
+                let pct = e.dup_percent();
+                let (kind, bar_cls, txt) = format_cloud_pct(
+                    e.dup_files,
+                    e.total_files,
+                    e.dup_bytes,
+                    e.size_bytes,
+                    pct,
+                );
+                update_status_pill(&pill, kind, Some(&txt));
+                bar.add_css_class(bar_cls);
+                bar.set_fraction((pct / 100.0).clamp(0.0, 1.0));
+                bar.set_visible(true);
             } else {
-                match e.status {
+                bar.set_visible(false);
+                let k = match e.status {
                     FileStatus::Dir => "dir",
                     FileStatus::Exact => "exact",
                     FileStatus::Media => "media",
                     FileStatus::Unique => "new",
-                }
-            };
-            update_status_pill(&pill, k, None);
+                };
+                update_status_pill(&pill, k, None);
+            }
         });
         let c_st = gtk::ColumnViewColumn::new(Some("Drive Status"), Some(f_st));
-        c_st.set_fixed_width(115);
+        c_st.set_fixed_width(130);
         col_view.append_column(&c_st);
 
         // Col 5: Matched Drives
@@ -449,7 +573,7 @@ impl CloudPage {
         // Cross-drive inspector card
         let insp_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
         insp_card.add_css_class("dc-inspector");
-        let insp_title = gtk::Label::new(Some("Select a cloud file to inspect local matches."));
+        let insp_title = gtk::Label::new(Some("Select a cloud file or folder to inspect local matches."));
         insp_title.set_xalign(0.0);
         insp_title.set_ellipsize(pango::EllipsizeMode::Middle);
         insp_title.add_css_class("heading");
@@ -507,11 +631,17 @@ impl CloudPage {
             dest_dropdown,
             dest_entry,
             skip_dupes_switch,
+            skip_small_lbl,
+            skip_small_switch,
             auto_index_switch,
             crumb_lbl,
             up_btn,
-            deep_check_btn,
+            rescan_btn,
+            cancel_scan_btn,
             search_entry,
+            summary_lbl,
+            summary_pill,
+            summary_bar,
             status_lbl,
             store,
             insp_title,
@@ -522,6 +652,7 @@ impl CloudPage {
             cancel_btn,
             remotes_cache: Rc::new(RefCell::new(Vec::new())),
             mounted_cache: Rc::new(RefCell::new(Vec::new())),
+            trees_cache: Rc::new(RefCell::new(HashMap::new())),
             current_remote: Rc::new(RefCell::new(String::new())),
             current_subpath: Rc::new(RefCell::new(String::new())),
             entries_cache: Rc::new(RefCell::new(Vec::new())),
@@ -532,7 +663,10 @@ impl CloudPage {
             active_job: Rc::new(RefCell::new(None)),
             history_jobs: Rc::new(RefCell::new(Vec::new())),
             cancel_flag: Rc::new(RefCell::new(None)),
+            scan_cancel_flag: Rc::new(RefCell::new(None)),
+            scan_gen: Rc::new(Cell::new(0)),
             suppress_dd: Rc::new(Cell::new(false)),
+            suppress_switches: Rc::new(Cell::new(false)),
             chip_btns,
         };
 
@@ -547,6 +681,31 @@ impl CloudPage {
         page
     }
 
+    pub fn set_compact(&self, compact: bool) {
+        self.main_split.set_collapsed(compact);
+        self.sidebar_toggle.set_visible(compact);
+    }
+
+    fn persist_switches(&self) {
+        if self.suppress_switches.get() {
+            return;
+        }
+        let mut s = self.db.get_settings();
+        s.rclone_skip_dupes = self.skip_dupes_switch.is_active();
+        s.rclone_skip_small_files = self.skip_small_switch.is_active();
+        s.rclone_auto_index = self.auto_index_switch.is_active();
+        let _ = self.db.save_settings(&s);
+    }
+
+    fn effective_min_size_bytes(&self) -> (u32, u64) {
+        let min_mb = self.db.get_settings().rclone_min_size_mb.max(1);
+        if self.skip_small_switch.is_active() {
+            (min_mb, min_mb as u64 * 1024 * 1024)
+        } else {
+            (min_mb, 0)
+        }
+    }
+
     fn wire_events(
         &self,
         refresh_rem_btn: &gtk::Button,
@@ -556,75 +715,124 @@ impl CloudPage {
         col_view: &gtk::ColumnView,
         selection: &gtk::SingleSelection,
     ) {
+        // Persist switches immediately when toggled
+        for sw in [
+            &self.skip_dupes_switch,
+            &self.skip_small_switch,
+            &self.auto_index_switch,
+        ] {
+            let p = self.clone();
+            sw.connect_state_set(move |_, _| {
+                glib::idle_add_local_once({
+                    let p2 = p.clone();
+                    move || p2.persist_switches()
+                });
+                glib::Propagation::Proceed
+            });
+        }
+
         // Reload remotes
         {
-            let h = self.clone_handle();
-            refresh_rem_btn.connect_clicked(move |_| h.refresh());
+            let p = self.clone();
+            refresh_rem_btn.connect_clicked(move |_| p.refresh());
         }
 
         // Select remote
         {
-            let rc_cache = Rc::clone(&self.remotes_cache);
-            let h = self.clone_handle();
+            let p = self.clone();
             self.remotes_list.connect_row_selected(move |_, opt| {
                 let Some(row) = opt else { return };
                 let idx = row.index() as usize;
-                let rem_name = rc_cache.borrow().get(idx).map(|r| r.name.clone());
+                let rem_name = p.remotes_cache.borrow().get(idx).map(|r| r.name.clone());
                 if let Some(name) = rem_name {
-                    h.load_remote_dir(&name, "");
+                    p.open_remote(&name, "", false);
                 }
             });
         }
 
-        // Double-click folder to descend
+        // Double-click folder to descend (instant cached lookup!)
         {
-            let store = self.store.clone();
-            let h = self.clone_handle();
-            let cur_rem = Rc::clone(&self.current_remote);
+            let p = self.clone();
             col_view.connect_activate(move |_, pos| {
-                let Some(obj) = store.item(pos).and_downcast::<glib::BoxedAnyObject>() else {
+                let Some(obj) = p.store.item(pos).and_downcast::<glib::BoxedAnyObject>() else {
                     return;
                 };
                 let entry = obj.borrow::<RemoteEntryData>().entry.clone();
                 if entry.is_dir {
-                    let rem = cur_rem.borrow().clone();
-                    h.load_remote_dir(&rem, &entry.path);
+                    let rem = p.current_remote.borrow().clone();
+                    p.show_dir(&rem, &entry.path);
                 }
             });
         }
 
         // Selection -> inspector
         {
-            let it = self.insp_title.clone();
-            let id_box = self.insp_details.clone();
+            let p = self.clone();
             selection.connect_selected_item_notify(move |sel| {
-                while let Some(c) = id_box.first_child() {
-                    id_box.remove(&c);
+                while let Some(c) = p.insp_details.first_child() {
+                    p.insp_details.remove(&c);
                 }
-                let Some(obj) = sel
-                    .selected_item()
-                    .and_downcast::<glib::BoxedAnyObject>()
-                else {
-                    it.set_text("Select a cloud file to see matching copies on your hard drives.");
+                let Some(obj) = sel.selected_item().and_downcast::<glib::BoxedAnyObject>() else {
+                    p.insp_title
+                        .set_text("Select a cloud file or folder to inspect local matches.");
                     return;
                 };
                 let entry = obj.borrow::<RemoteEntryData>().entry.clone();
-                it.set_text(&format!(
-                    "{}  ({})",
-                    entry.name,
-                    if entry.is_dir {
-                        "Folder".to_string()
-                    } else {
-                        format_size(entry.size_bytes)
+                if entry.is_dir {
+                    let pct = entry.dup_percent();
+                    p.insp_title.set_text(&format!(
+                        "{}  (Folder · {} files · {} · {:.1}% of storage)",
+                        entry.path,
+                        entry.total_files,
+                        format_size(entry.size_bytes),
+                        pct,
+                    ));
+                    let summary_line = gtk::Label::new(Some(&format!(
+                        "{} of {} already on drives ({:.1}% by size · {}/{} files: {} exact, {} same media)",
+                        format_size(entry.dup_bytes),
+                        format_size(entry.size_bytes),
+                        pct,
+                        entry.dup_files,
+                        entry.total_files,
+                        entry.exact_dup_files,
+                        entry.media_dup_files,
+                    )));
+                    summary_line.set_xalign(0.0);
+                    summary_line.set_wrap(true);
+                    p.insp_details.append(&summary_line);
+                    let drives = entry.matched_drive_labels();
+                    if !drives.is_empty() {
+                        let drv_lbl = gtk::Label::new(Some(&format!(
+                            "Matching local drives: {}",
+                            drives.join(", ")
+                        )));
+                        drv_lbl.set_xalign(0.0);
+                        drv_lbl.add_css_class("dim-label");
+                        p.insp_details.append(&drv_lbl);
                     }
-                ));
+                    return;
+                }
+
+                p.insp_title
+                    .set_text(&format!("{}  ({})", entry.path, format_size(entry.size_bytes)));
+                let (min_mb, min_bytes) = p.effective_min_size_bytes();
+                if min_bytes > 0 && entry.size_bytes < min_bytes {
+                    let ex_lbl = gtk::Label::new(Some(&format!(
+                        "Exempt from transfer — smaller than the {min_mb} MB minimum file size setting."
+                    )));
+                    ex_lbl.set_xalign(0.0);
+                    ex_lbl.set_wrap(true);
+                    ex_lbl.add_css_class("dim-label");
+                    p.insp_details.append(&ex_lbl);
+                }
+
                 if entry.matches.is_empty() {
                     let ok = gtk::Label::new(Some(
                         "New — no matching copy found on any cataloged drive.",
                     ));
                     ok.set_xalign(0.0);
                     ok.add_css_class("dim-label");
-                    id_box.append(&ok);
+                    p.insp_details.append(&ok);
                 } else {
                     for m in entry.matches.iter().take(10) {
                         let r = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -642,52 +850,62 @@ impl CloudPage {
                         lb.set_xalign(0.0);
                         lb.set_ellipsize(pango::EllipsizeMode::Middle);
                         r.append(&lb);
-                        id_box.append(&r);
+                        p.insp_details.append(&r);
                     }
                 }
             });
         }
 
-        // Up button
+        // Up button (instant cached parent jump)
         {
-            let h = self.clone_handle();
-            let cr = Rc::clone(&self.current_remote);
-            let cs = Rc::clone(&self.current_subpath);
+            let p = self.clone();
             self.up_btn.connect_clicked(move |_| {
-                let rem = cr.borrow().clone();
-                let sub = cs.borrow().clone();
+                let rem = p.current_remote.borrow().clone();
+                let sub = p.current_subpath.borrow().clone();
                 if rem.is_empty() || sub.is_empty() {
                     return;
                 }
                 let parent = match sub.trim_end_matches('/').rsplit_once('/') {
-                    Some((p, _)) => p.to_string(),
+                    Some((par, _)) => par.to_string(),
                     None => String::new(),
                 };
-                h.load_remote_dir(&rem, &parent);
+                p.show_dir(&rem, &parent);
             });
         }
 
-        // Deep check folder button
+        // Rescan Remote button
         {
-            let h = self.clone_handle();
-            self.deep_check_btn.connect_clicked(move |_| {
-                h.run_deep_folder_check();
+            let p = self.clone();
+            self.rescan_btn.connect_clicked(move |_| {
+                let rem = p.current_remote.borrow().clone();
+                let sub = p.current_subpath.borrow().clone();
+                if !rem.is_empty() {
+                    p.open_remote(&rem, &sub, true);
+                }
+            });
+        }
+
+        // Cancel recursive scan button
+        {
+            let p = self.clone();
+            self.cancel_scan_btn.connect_clicked(move |_| {
+                if let Some(ref flag) = *p.scan_cancel_flag.borrow() {
+                    flag.store(true, Ordering::Relaxed);
+                }
             });
         }
 
         // Destination dropdown
         {
-            let mc = Rc::clone(&self.mounted_cache);
-            let de = self.dest_entry.clone();
-            let sup = Rc::clone(&self.suppress_dd);
+            let p = self.clone();
             self.dest_dropdown.connect_selected_notify(move |dd| {
-                if sup.get() {
+                if p.suppress_dd.get() {
                     return;
                 }
                 let idx = dd.selected() as usize;
-                if let Some(drv) = mc.borrow().get(idx) {
+                if let Some(drv) = p.mounted_cache.borrow().get(idx) {
                     let dl = PathBuf::from(&drv.mount_point).join("DriveCrawl_Downloads");
-                    de.set_text(&dl.to_string_lossy());
+                    p.dest_entry.set_text(&dl.to_string_lossy());
                 }
             });
         }
@@ -713,35 +931,46 @@ impl CloudPage {
             });
         }
 
-        // Select All New
+        // Select All New (respects < X MB exemption!)
         {
-            let ec = Rc::clone(&self.entries_cache);
-            let sp = Rc::clone(&self.selected_paths);
-            let h = self.clone_handle();
+            let p = self.clone();
             select_new_btn.connect_clicked(move |_| {
+                let (min_mb, min_bytes) = p.effective_min_size_bytes();
+                let mut selected_cnt = 0usize;
+                let mut exempted_small = 0usize;
                 {
-                    let mut set = sp.borrow_mut();
-                    for e in ec.borrow().iter() {
+                    let mut set = p.selected_paths.borrow_mut();
+                    for e in p.entries_cache.borrow().iter() {
                         if !e.is_dir && e.status == FileStatus::Unique {
+                            if min_bytes > 0 && e.size_bytes < min_bytes {
+                                exempted_small += 1;
+                                continue;
+                            }
                             set.insert(e.path.clone());
+                            selected_cnt += 1;
                         }
                     }
                 }
-                h.apply_filters();
+                p.apply_filters();
+                if exempted_small > 0 {
+                    (p.show_toast)(format!(
+                        "Selected {selected_cnt} new file(s) ({exempted_small} skipped < {min_mb} MB)"
+                    ));
+                }
             });
         }
 
         // Transfer Selected
         {
-            let h = self.clone_handle();
-            pull_btn.connect_clicked(move |_| h.enqueue_selected());
+            let p = self.clone();
+            pull_btn.connect_clicked(move |_| p.enqueue_selected());
         }
 
-        // Cancel Active
+        // Cancel Active transfer
         {
-            let cf = Rc::clone(&self.cancel_flag);
+            let p = self.clone();
             self.cancel_btn.connect_clicked(move |_| {
-                if let Some(ref flag) = *cf.borrow() {
+                if let Some(ref flag) = *p.cancel_flag.borrow() {
                     flag.store(true, Ordering::Relaxed);
                 }
             });
@@ -753,15 +982,14 @@ impl CloudPage {
         for (key, btn) in &self.chip_btns {
             let key_s = (*key).to_string();
             let sup = Rc::clone(&chip_sup);
-            let fm = Rc::clone(&self.filter_mode);
             let sibs = all_chips.clone();
-            let h = self.clone_handle();
+            let p = self.clone();
             btn.connect_toggled(move |b| {
                 if sup.get() {
                     return;
                 }
                 if !b.is_active() {
-                    if *fm.borrow() == key_s {
+                    if *p.filter_mode.borrow() == key_s {
                         sup.set(true);
                         b.set_active(true);
                         sup.set(false);
@@ -775,107 +1003,66 @@ impl CloudPage {
                     }
                 }
                 sup.set(false);
-                *fm.borrow_mut() = key_s.clone();
-                h.apply_filters();
+                *p.filter_mode.borrow_mut() = key_s.clone();
+                p.apply_filters();
             });
         }
         {
-            let st = Rc::clone(&self.search_text);
-            let h = self.clone_handle();
+            let p = self.clone();
             self.search_entry.connect_search_changed(move |se| {
-                *st.borrow_mut() = se.text().to_lowercase();
-                h.apply_filters();
+                *p.search_text.borrow_mut() = se.text().to_lowercase();
+                p.apply_filters();
             });
         }
     }
 
-    fn clone_handle(&self) -> CloudHandle {
-        CloudHandle {
-            db: self.db.clone(),
-            show_toast: Rc::clone(&self.show_toast),
-            on_catalog_changed: Rc::clone(&self.on_catalog_changed),
-            banner: self.banner.clone(),
-            status_overlay: self.status_overlay.clone(),
-            main_split: self.main_split.clone(),
-            remotes_list: self.remotes_list.clone(),
-            dest_dropdown: self.dest_dropdown.clone(),
-            dest_entry: self.dest_entry.clone(),
-            skip_dupes_switch: self.skip_dupes_switch.clone(),
-            auto_index_switch: self.auto_index_switch.clone(),
-            crumb_lbl: self.crumb_lbl.clone(),
-            up_btn: self.up_btn.clone(),
-            deep_check_btn: self.deep_check_btn.clone(),
-            status_lbl: self.status_lbl.clone(),
-            store: self.store.clone(),
-            transfer_listbox: self.transfer_listbox.clone(),
-            transfer_progress: self.transfer_progress.clone(),
-            transfer_status_lbl: self.transfer_status_lbl.clone(),
-            cancel_btn: self.cancel_btn.clone(),
-            remotes_cache: Rc::clone(&self.remotes_cache),
-            mounted_cache: Rc::clone(&self.mounted_cache),
-            current_remote: Rc::clone(&self.current_remote),
-            current_subpath: Rc::clone(&self.current_subpath),
-            entries_cache: Rc::clone(&self.entries_cache),
-            selected_paths: Rc::clone(&self.selected_paths),
-            search_text: Rc::clone(&self.search_text),
-            filter_mode: Rc::clone(&self.filter_mode),
-            queue: Rc::clone(&self.queue),
-            active_job: Rc::clone(&self.active_job),
-            history_jobs: Rc::clone(&self.history_jobs),
-            cancel_flag: Rc::clone(&self.cancel_flag),
-            suppress_dd: Rc::clone(&self.suppress_dd),
-        }
-    }
-
-    pub fn set_compact(&self, compact: bool) {
-        self.main_split.set_collapsed(compact);
-        self.sidebar_toggle.set_visible(compact);
-    }
-
     pub fn refresh(&self) {
-        self.clone_handle().refresh();
-    }
-}
+        let s = self.db.get_settings();
+        self.suppress_switches.set(true);
+        self.skip_dupes_switch.set_active(s.rclone_skip_dupes);
+        self.skip_small_switch.set_active(s.rclone_skip_small_files);
+        self.skip_small_lbl
+            .set_text(&format!("Skip Files < {} MB", s.rclone_min_size_mb.max(1)));
+        self.auto_index_switch.set_active(s.rclone_auto_index);
+        self.suppress_switches.set(false);
 
-#[derive(Clone)]
-struct CloudHandle {
-    db: CatalogDB,
-    show_toast: Rc<dyn Fn(String)>,
-    on_catalog_changed: Rc<dyn Fn()>,
-    banner: adw::Banner,
-    status_overlay: adw::StatusPage,
-    main_split: adw::OverlaySplitView,
-    remotes_list: gtk::ListBox,
-    dest_dropdown: gtk::DropDown,
-    dest_entry: gtk::Entry,
-    skip_dupes_switch: gtk::Switch,
-    auto_index_switch: gtk::Switch,
-    crumb_lbl: gtk::Label,
-    up_btn: gtk::Button,
-    deep_check_btn: gtk::Button,
-    status_lbl: gtk::Label,
-    store: gio::ListStore,
-    transfer_listbox: gtk::ListBox,
-    transfer_progress: gtk::ProgressBar,
-    transfer_status_lbl: gtk::Label,
-    cancel_btn: gtk::Button,
-    remotes_cache: Rc<RefCell<Vec<RcloneRemote>>>,
-    mounted_cache: Rc<RefCell<Vec<MountedDrive>>>,
-    current_remote: Rc<RefCell<String>>,
-    current_subpath: Rc<RefCell<String>>,
-    entries_cache: Rc<RefCell<Vec<RemoteEntry>>>,
-    selected_paths: Rc<RefCell<HashSet<String>>>,
-    search_text: Rc<RefCell<String>>,
-    filter_mode: Rc<RefCell<String>>,
-    queue: Rc<RefCell<VecDeque<TransferJob>>>,
-    active_job: Rc<RefCell<Option<TransferJob>>>,
-    history_jobs: Rc<RefCell<Vec<TransferJob>>>,
-    cancel_flag: Rc<RefCell<Option<Arc<AtomicBool>>>>,
-    suppress_dd: Rc<Cell<bool>>,
-}
+        // Re-annotate any cached RemoteTrees against the latest local drive catalog
+        let cur_trees: Vec<(String, RemoteTree)> = self
+            .trees_cache
+            .borrow()
+            .iter()
+            .map(|(k, t)| (k.clone(), t.clone()))
+            .collect();
+        if !cur_trees.is_empty() {
+            let db_c = self.db.clone();
+            let cs = s.case_sensitive;
+            let ie = s.ignore_empty_files;
+            let (tx, rx) = async_channel::bounded::<Vec<(String, RemoteTree)>>(1);
+            std::thread::spawn(move || {
+                let updated: Vec<(String, RemoteTree)> = cur_trees
+                    .into_iter()
+                    .map(|(k, t)| (k, t.reannotate(&db_c, cs, ie)))
+                    .collect();
+                let _ = tx.send_blocking(updated);
+            });
+            let page = self.clone();
+            glib::spawn_future_local(async move {
+                if let Ok(updated) = rx.recv().await {
+                    {
+                        let mut map = page.trees_cache.borrow_mut();
+                        for (k, t) in updated {
+                            map.insert(k, t);
+                        }
+                    }
+                    let rem = page.current_remote.borrow().clone();
+                    let sub = page.current_subpath.borrow().clone();
+                    if !rem.is_empty() && page.trees_cache.borrow().contains_key(&rem) {
+                        page.show_dir(&rem, &sub);
+                    }
+                }
+            });
+        }
 
-impl CloudHandle {
-    fn refresh(&self) {
         // Refresh mounted destination drives
         let mounted = list_mounted_drives();
         let mut labels: Vec<String> = mounted
@@ -978,25 +1165,82 @@ impl CloudHandle {
         });
     }
 
-    fn load_remote_dir(&self, remote: &str, subpath: &str) {
+    fn open_remote(&self, remote: &str, target_subpath: &str, force_rescan: bool) {
+        if !force_rescan && self.trees_cache.borrow().contains_key(remote) {
+            self.show_dir(remote, target_subpath);
+            return;
+        }
+
+        if let Some(ref prev_flag) = *self.scan_cancel_flag.borrow() {
+            prev_flag.store(true, Ordering::Relaxed);
+        }
+        let my_gen = self.scan_gen.get().wrapping_add(1);
+        self.scan_gen.set(my_gen);
+
+        let flag = Arc::new(AtomicBool::new(false));
+        *self.scan_cancel_flag.borrow_mut() = Some(Arc::clone(&flag));
+
         let rem_s = remote.to_string();
-        let sub_s = subpath.to_string();
+        let sub_target = target_subpath.to_string();
         let db = self.db.clone();
         let settings = db.get_settings();
-        self.status_lbl.set_text(&format!("Listing {rem_s}:{sub_s}…"));
+
+        self.rescan_btn.set_sensitive(false);
+        self.cancel_scan_btn.set_visible(true);
         self.banner.set_revealed(false);
+        self.status_lbl.set_text("Scanning recursively…");
+        self.summary_lbl
+            .set_text(&format!("Scanning {rem_s}: recursively…"));
+        update_status_pill(&self.summary_pill, "dir", Some("Scanning…"));
+        self.summary_bar.pulse();
 
         let (tx, rx) = async_channel::unbounded::<ListWorkerMsg>();
         std::thread::spawn(move || {
-            match list_remote_path(&rem_s, &sub_s, false, false) {
-                Ok(mut entries) => {
-                    annotate_remote_entries(
+            if !force_rescan {
+                if let Some((scanned_at, cached_raw)) = db.load_remote_cache(&rem_s) {
+                    let tree = build_remote_tree(
+                        &rem_s,
+                        scanned_at,
+                        cached_raw,
                         &db,
-                        &mut entries,
                         settings.case_sensitive,
                         settings.ignore_empty_files,
                     );
-                    let _ = tx.send_blocking(ListWorkerMsg::Entries(entries, rem_s, sub_s));
+                    let _ = tx.send_blocking(ListWorkerMsg::TreeReady(tree, sub_target));
+                    return;
+                }
+            }
+
+            let tx_prog = tx.clone();
+            match list_remote_path_streaming(
+                &rem_s,
+                "",
+                true,
+                false,
+                Some(|cnt: usize, path: &str| {
+                    let _ = tx_prog.send_blocking(ListWorkerMsg::ScanProgress(
+                        cnt,
+                        path.to_string(),
+                    ));
+                }),
+                Some(&flag),
+            ) {
+                Ok(raw_entries) => {
+                    if flag.load(Ordering::Relaxed) {
+                        let _ = tx.send_blocking(ListWorkerMsg::ScanCancelled);
+                        return;
+                    }
+                    let scanned_at = Local::now().format("%Y-%m-%d %H:%M").to_string();
+                    let _ = db.save_remote_cache(&rem_s, &scanned_at, &raw_entries);
+                    let tree = build_remote_tree(
+                        &rem_s,
+                        scanned_at,
+                        raw_entries,
+                        &db,
+                        settings.case_sensitive,
+                        settings.ignore_empty_files,
+                    );
+                    let _ = tx.send_blocking(ListWorkerMsg::TreeReady(tree, sub_target));
                 }
                 Err(e) => {
                     let _ = tx.send_blocking(ListWorkerMsg::Err(e.to_string()));
@@ -1007,25 +1251,53 @@ impl CloudHandle {
         let h = self.clone();
         glib::spawn_future_local(async move {
             while let Ok(msg) = rx.recv().await {
+                if h.scan_gen.get() != my_gen {
+                    break;
+                }
                 match msg {
-                    ListWorkerMsg::Entries(entries, rem, sub) => {
-                        *h.current_remote.borrow_mut() = rem.clone();
-                        *h.current_subpath.borrow_mut() = sub.clone();
-                        h.selected_paths.borrow_mut().clear();
-                        h.up_btn.set_sensitive(!sub.is_empty());
-                        h.deep_check_btn.set_sensitive(true);
-                        h.crumb_lbl.set_text(&if sub.is_empty() {
-                            format!("{rem}:/")
+                    ListWorkerMsg::ScanProgress(cnt, cur_path) => {
+                        h.summary_bar.pulse();
+                        let short = if cur_path.is_empty() {
+                            String::new()
                         } else {
-                            format!("{rem}:/{sub}")
-                        });
-                        *h.entries_cache.borrow_mut() = entries;
-                        h.apply_filters();
+                            format!(" · {cur_path}")
+                        };
+                        h.summary_lbl
+                            .set_text(&format!("Recursive scan: {cnt} item(s){short}"));
+                        update_status_pill(&h.summary_pill, "dir", Some(&format!("{cnt} items")));
+                    }
+                    ListWorkerMsg::TreeReady(tree, sub) => {
+                        let rem = tree.remote.clone();
+                        let total_files = tree.files.len();
+                        let scanned_at = tree.scanned_at.clone();
+                        h.trees_cache.borrow_mut().insert(rem.clone(), tree);
+                        h.cancel_scan_btn.set_visible(false);
+                        h.rescan_btn.set_sensitive(true);
+                        h.banner.set_title(&format!(
+                            "Recursive index ready for {rem}: — {total_files} file(s) cached ({scanned_at}). Folders open instantaneously."
+                        ));
+                        h.banner.set_revealed(true);
+                        h.show_dir(&rem, &sub);
+                        break;
+                    }
+                    ListWorkerMsg::ScanCancelled => {
+                        h.cancel_scan_btn.set_visible(false);
+                        h.rescan_btn
+                            .set_sensitive(!h.current_remote.borrow().is_empty());
+                        h.status_lbl.set_text("Scan cancelled");
+                        h.summary_lbl.set_text("Recursive remote scan cancelled.");
+                        update_status_pill(&h.summary_pill, "muted", Some("Cancelled"));
+                        h.summary_bar.set_fraction(0.0);
                         break;
                     }
                     ListWorkerMsg::Err(e) => {
-                        h.status_lbl.set_text("Error loading folder");
-                        (h.show_toast)(format!("Failed listing remote: {e}"));
+                        h.cancel_scan_btn.set_visible(false);
+                        h.rescan_btn
+                            .set_sensitive(!h.current_remote.borrow().is_empty());
+                        h.status_lbl.set_text("Error scanning remote");
+                        update_status_pill(&h.summary_pill, "failed", Some("Error"));
+                        h.summary_bar.set_fraction(0.0);
+                        (h.show_toast)(format!("Failed scanning remote: {e}"));
                         break;
                     }
                     _ => {}
@@ -1034,76 +1306,116 @@ impl CloudHandle {
         });
     }
 
-    fn run_deep_folder_check(&self) {
-        let rem = self.current_remote.borrow().clone();
-        let sub = self.current_subpath.borrow().clone();
-        if rem.is_empty() {
-            return;
+    fn show_dir(&self, remote: &str, subpath: &str) {
+        let clean_sub = subpath.trim_matches('/').to_string();
+        *self.current_remote.borrow_mut() = remote.to_string();
+        *self.current_subpath.borrow_mut() = clean_sub.clone();
+        self.selected_paths.borrow_mut().clear();
+        self.up_btn.set_sensitive(!clean_sub.is_empty());
+        self.rescan_btn.set_sensitive(!remote.is_empty());
+        self.crumb_lbl.set_text(&if clean_sub.is_empty() {
+            format!("{remote}:/")
+        } else {
+            format!("{remote}:/{clean_sub}")
+        });
+
+        let summary = self
+            .trees_cache
+            .borrow()
+            .get(remote)
+            .map(|t| t.summary(&clean_sub))
+            .unwrap_or_default();
+        self.render_summary(remote, &clean_sub, &summary);
+        self.apply_filters();
+    }
+
+    fn render_summary(&self, remote: &str, subpath: &str, summary: &FolderSummary) {
+        let loc = if subpath.is_empty() {
+            format!("{remote}:/")
+        } else {
+            format!("{remote}:/{subpath}")
+        };
+        let pct = summary.dup_percent();
+        let (pill_kind, bar_cls, pct_lbl) = format_cloud_pct(
+            summary.dup_count,
+            summary.total_files,
+            summary.dup_bytes,
+            summary.total_bytes,
+            pct,
+        );
+
+        self.summary_lbl.set_text(&format!(
+            "{} files ({}) in {loc}",
+            summary.total_files,
+            format_size(summary.total_bytes),
+        ));
+
+        if summary.total_files == 0 {
+            update_status_pill(&self.summary_pill, "muted", Some("No files"));
+        } else if summary.dup_count == 0 {
+            update_status_pill(&self.summary_pill, "unique", Some("0% dup · All unique"));
+        } else {
+            update_status_pill(
+                &self.summary_pill,
+                pill_kind,
+                Some(&format!(
+                    "{} · {} / {} ({}/{})",
+                    pct_lbl,
+                    format_size(summary.dup_bytes),
+                    format_size(summary.total_bytes),
+                    summary.dup_count,
+                    summary.total_files,
+                )),
+            );
         }
-        let db = self.db.clone();
-        let settings = db.get_settings();
-        self.status_lbl.set_text("Running recursive duplicate check…");
 
-        let (tx, rx) = async_channel::unbounded::<ListWorkerMsg>();
-        std::thread::spawn(move || {
-            match check_remote_folder_dupes(
-                &db,
-                &rem,
-                &sub,
-                settings.case_sensitive,
-                settings.ignore_empty_files,
-            ) {
-                Ok(entries) => {
-                    let _ = tx.send_blocking(ListWorkerMsg::FolderCheck(
-                        format!("{rem}:/{sub}"),
-                        entries,
-                    ));
-                }
-                Err(e) => {
-                    let _ = tx.send_blocking(ListWorkerMsg::Err(e.to_string()));
-                }
-            }
-        });
-
-        let h = self.clone();
-        glib::spawn_future_local(async move {
-            while let Ok(msg) = rx.recv().await {
-                match msg {
-                    ListWorkerMsg::FolderCheck(target, entries) => {
-                        let dupes = entries
-                            .iter()
-                            .filter(|e| e.status != FileStatus::Unique)
-                            .count();
-                        let news = entries.len().saturating_sub(dupes);
-                        h.banner.set_title(&format!(
-                            "Deep check of {target}: {news} new files, {dupes} already on your hard drives."
-                        ));
-                        h.banner.set_revealed(true);
-                        h.status_lbl.set_text("Deep check complete");
-                        break;
-                    }
-                    ListWorkerMsg::Err(e) => {
-                        (h.show_toast)(format!("Deep check failed: {e}"));
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        });
+        for cls in [
+            "dc-folder-bar-exact",
+            "dc-folder-bar-media",
+            "dc-folder-bar-unique",
+        ] {
+            self.summary_bar.remove_css_class(cls);
+        }
+        self.summary_bar.add_css_class(bar_cls);
+        self.summary_bar
+            .set_fraction((pct / 100.0).clamp(0.0, 1.0));
     }
 
     fn apply_filters(&self) {
         self.store.remove_all();
+        let rem = self.current_remote.borrow().clone();
+        let sub = self.current_subpath.borrow().clone();
         let search = self.search_text.borrow().clone();
         let mode = self.filter_mode.borrow().clone();
-        let entries = self.entries_cache.borrow();
 
-        let items: Vec<glib::BoxedAnyObject> = entries
+        let source_entries: Vec<RemoteEntry> = {
+            let trees = self.trees_cache.borrow();
+            if let Some(tree) = trees.get(&rem) {
+                if mode == "flat" || !search.is_empty() {
+                    tree.files_under(&sub)
+                } else {
+                    tree.children(&sub).to_vec()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+
+        *self.entries_cache.borrow_mut() = source_entries.clone();
+
+        let items: Vec<glib::BoxedAnyObject> = source_entries
             .iter()
             .filter(|e| {
                 let m_ok = match mode.as_str() {
                     "new" => e.is_dir || e.status == FileStatus::Unique,
-                    "dupe" => !e.is_dir && e.status != FileStatus::Unique,
+                    "dupe" => {
+                        if e.is_dir {
+                            e.dup_files > 0
+                        } else {
+                            e.status != FileStatus::Unique
+                        }
+                    }
+                    "flat" => !e.is_dir,
                     _ => true,
                 };
                 if !m_ok {
@@ -1112,12 +1424,12 @@ impl CloudHandle {
                 if search.is_empty() {
                     return true;
                 }
-                e.name.to_lowercase().contains(&search)
+                e.path.to_lowercase().contains(&search)
             })
             .map(|e| glib::BoxedAnyObject::new(RemoteEntryData { entry: e.clone() }))
             .collect();
 
-        let total = entries.len();
+        let total = source_entries.len();
         let shown = items.len();
         if !items.is_empty() {
             self.store.splice(0, 0, &items);
@@ -1138,16 +1450,18 @@ impl CloudHandle {
         }
         let rem = self.current_remote.borrow().clone();
         let skip_dupes = self.skip_dupes_switch.is_active();
+        let (min_mb, min_bytes) = self.effective_min_size_bytes();
         let entries = self.entries_cache.borrow().clone();
 
         let mut added = 0usize;
-        let mut skipped = 0usize;
+        let mut skipped_dupe = 0usize;
+        let mut skipped_small = 0usize;
         for e in entries {
             if !selected.contains(&e.path) {
                 continue;
             }
             if !e.is_dir && skip_dupes && e.status != FileStatus::Unique {
-                skipped += 1;
+                skipped_dupe += 1;
                 self.history_jobs.borrow_mut().push(TransferJob {
                     id: format!("skip-{}", e.path),
                     remote_spec: format!("{rem}:"),
@@ -1157,23 +1471,33 @@ impl CloudHandle {
                     size_bytes: e.size_bytes,
                     status: JobStatus::Skipped,
                     progress: Default::default(),
-                    error: String::new(),
+                    error: "Skipped (already on drive)".into(),
                     matched_drives: e.matched_drive_labels(),
                     indexed_count: 0,
                 });
                 continue;
             }
-            let local_dest = if e.is_dir {
-                PathBuf::from(&dest_root)
-                    .join(&e.name)
-                    .to_string_lossy()
-                    .to_string()
-            } else {
-                PathBuf::from(&dest_root)
-                    .join(&e.name)
-                    .to_string_lossy()
-                    .to_string()
-            };
+            if !e.is_dir && min_bytes > 0 && e.size_bytes < min_bytes {
+                skipped_small += 1;
+                self.history_jobs.borrow_mut().push(TransferJob {
+                    id: format!("skip-small-{}", e.path),
+                    remote_spec: format!("{rem}:"),
+                    remote_path: e.path.clone(),
+                    is_dir: false,
+                    local_dest: dest_root.clone(),
+                    size_bytes: e.size_bytes,
+                    status: JobStatus::Skipped,
+                    progress: Default::default(),
+                    error: format!("Skipped (< {min_mb} MB)"),
+                    matched_drives: Vec::new(),
+                    indexed_count: 0,
+                });
+                continue;
+            }
+            let local_dest = PathBuf::from(&dest_root)
+                .join(&e.name)
+                .to_string_lossy()
+                .to_string();
             self.queue.borrow_mut().push_back(TransferJob {
                 id: format!("job-{}", e.path),
                 remote_spec: format!("{rem}:"),
@@ -1191,18 +1515,23 @@ impl CloudHandle {
         }
         self.render_queue();
         if added > 0 {
-            (self.show_toast)(format!(
-                "Queued {added} transfer(s){}",
-                if skipped > 0 {
-                    format!(" ({skipped} skipped as existing duplicates)")
-                } else {
-                    String::new()
-                }
-            ));
+            let mut notes = Vec::new();
+            if skipped_dupe > 0 {
+                notes.push(format!("{skipped_dupe} duplicate(s)"));
+            }
+            if skipped_small > 0 {
+                notes.push(format!("{skipped_small} < {min_mb} MB"));
+            }
+            let note_str = if notes.is_empty() {
+                String::new()
+            } else {
+                format!(" (skipped {})", notes.join(", "))
+            };
+            (self.show_toast)(format!("Queued {added} transfer(s){note_str}"));
             self.start_next_job();
-        } else if skipped > 0 {
+        } else if skipped_dupe > 0 || skipped_small > 0 {
             (self.show_toast)(format!(
-                "Skipped all {skipped} selected file(s) — already present on local drives."
+                "Skipped all selected file(s): {skipped_dupe} already on drives, {skipped_small} smaller than {min_mb} MB."
             ));
         }
     }
@@ -1230,49 +1559,83 @@ impl CloudHandle {
         let settings = db.get_settings();
         let skip_dupes = self.skip_dupes_switch.is_active();
         let auto_index = self.auto_index_switch.is_active();
+        let (_, min_size_bytes) = self.effective_min_size_bytes();
         let transfers = settings.rclone_transfers;
         let bwlimit = settings.rclone_bwlimit.clone();
         let case_sensitive = settings.case_sensitive;
         let ignore_empty = settings.ignore_empty_files;
 
+        // Precompute exclude_rel_paths directly from the cached recursive tree when available
+        let rem_key = job.remote_spec.trim_end_matches(':').to_string();
+        let cached_excl: Option<Vec<String>> = if job.is_dir && skip_dupes {
+            self.trees_cache.borrow().get(&rem_key).map(|tree| {
+                let prefix = job.remote_path.trim_matches('/');
+                tree.files_under(prefix)
+                    .into_iter()
+                    .filter(|e| !e.is_dir && e.status != FileStatus::Unique)
+                    .map(|e| {
+                        if prefix.is_empty() {
+                            e.path
+                        } else {
+                            e.path
+                                .strip_prefix(&format!("{prefix}/"))
+                                .unwrap_or(&e.name)
+                                .to_string()
+                        }
+                    })
+                    .collect()
+            })
+        } else {
+            None
+        };
+
         let (tx, rx) = async_channel::unbounded::<TransferMsg>();
         std::thread::spawn(move || {
-            let mut excl: Option<Vec<String>> = None;
-            if job.is_dir && skip_dupes {
-                if let Ok(entries) = check_remote_folder_dupes(
-                    &db,
-                    &job.remote_spec,
-                    &job.remote_path,
-                    case_sensitive,
-                    ignore_empty,
-                ) {
-                    let prefix = job.remote_path.trim_end_matches('/');
-                    let skipped: Vec<String> = entries
-                        .into_iter()
-                        .filter(|e| !e.is_dir && e.status != FileStatus::Unique)
-                        .map(|e| {
-                            if prefix.is_empty() {
-                                e.path
-                            } else {
-                                e.path
-                                    .strip_prefix(&format!("{prefix}/"))
-                                    .unwrap_or(&e.name)
-                                    .to_string()
-                            }
-                        })
-                        .collect();
-                    if !skipped.is_empty() {
-                        excl = Some(skipped);
+            let mut excl: Option<Vec<String>> = match cached_excl {
+                Some(v) if !v.is_empty() => Some(v),
+                Some(_) => None,
+                None if job.is_dir && skip_dupes => {
+                    if let Ok(entries) = check_remote_folder_dupes(
+                        &db,
+                        &job.remote_spec,
+                        &job.remote_path,
+                        case_sensitive,
+                        ignore_empty,
+                    ) {
+                        let prefix = job.remote_path.trim_end_matches('/');
+                        let skipped: Vec<String> = entries
+                            .into_iter()
+                            .filter(|e| !e.is_dir && e.status != FileStatus::Unique)
+                            .map(|e| {
+                                if prefix.is_empty() {
+                                    e.path
+                                } else {
+                                    e.path
+                                        .strip_prefix(&format!("{prefix}/"))
+                                        .unwrap_or(&e.name)
+                                        .to_string()
+                                }
+                            })
+                            .collect();
+                        if skipped.is_empty() {
+                            None
+                        } else {
+                            Some(skipped)
+                        }
+                    } else {
+                        None
                     }
                 }
-            }
+                None => None,
+            };
 
             let tx_p = tx.clone();
             let _ = run_rclone_transfer(
                 &mut job,
                 transfers,
                 &bwlimit,
-                excl.as_deref(),
+                excl.take().as_deref(),
+                min_size_bytes,
                 false,
                 Some(move |j: &TransferJob| {
                     let _ = tx_p.send_blocking(TransferMsg::Progress(j.clone()));
@@ -1336,9 +1699,14 @@ impl CloudHandle {
             all_jobs.push(hist.clone());
         }
         for j in all_jobs {
+            let sub = if j.error.is_empty() {
+                format!("-> {}", j.local_dest)
+            } else {
+                format!("-> {} · {}", j.local_dest, j.error)
+            };
             let row = adw::ActionRow::builder()
                 .title(&format!("{}{}", j.remote_spec, j.remote_path))
-                .subtitle(&format!("-> {}", j.local_dest))
+                .subtitle(&sub)
                 .build();
             row.add_suffix(&make_status_pill(j.status.as_str(), None));
             self.transfer_listbox.append(&row);

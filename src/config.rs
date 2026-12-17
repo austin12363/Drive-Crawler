@@ -78,6 +78,8 @@ pub struct AppSettings {
     pub rclone_bwlimit: String,
     pub rclone_skip_dupes: bool,
     pub rclone_auto_index: bool,
+    pub rclone_skip_small_files: bool,
+    pub rclone_min_size_mb: u32,
 }
 
 impl Default for AppSettings {
@@ -93,11 +95,20 @@ impl Default for AppSettings {
             rclone_bwlimit: String::new(),
             rclone_skip_dupes: true,
             rclone_auto_index: true,
+            rclone_skip_small_files: false,
+            rclone_min_size_mb: 5,
         }
     }
 }
 
 impl AppSettings {
+    pub fn rclone_min_size_bytes(&self) -> u64 {
+        if self.rclone_skip_small_files && self.rclone_min_size_mb > 0 {
+            self.rclone_min_size_mb as u64 * 1024 * 1024
+        } else {
+            0
+        }
+    }
     pub fn resolved_quarantine_dir(&self) -> PathBuf {
         let trimmed = self.quarantine_dir.trim();
         if trimmed.is_empty() {
