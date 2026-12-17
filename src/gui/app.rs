@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk4 as gtk;
-use gtk::{gdk, gio, glib, prelude::*};
+use gtk::{gio, glib, prelude::*};
 use libadwaita as adw;
 use adw::prelude::*;
 
@@ -36,6 +36,56 @@ pub fn apply_color_scheme(theme: &str) {
     }
 }
 
+fn build_global_menubar() -> gio::Menu {
+    let menubar = gio::Menu::new();
+
+    // File
+    let file_menu = gio::Menu::new();
+    let file_ops = gio::Menu::new();
+    file_ops.append(Some("Scan Drive…"), Some("win.scan-drive"));
+    file_ops.append(Some("Check Drive / Folder…"), Some("win.check-drive"));
+    file_ops.append(Some("Refresh Drives & View"), Some("win.refresh"));
+    file_menu.append_section(None, &file_ops);
+
+    let file_export = gio::Menu::new();
+    file_export.append(Some("Export Full Catalog…"), Some("win.export-all"));
+    file_menu.append_section(None, &file_export);
+
+    let file_quit = gio::Menu::new();
+    file_quit.append(Some("Quit"), Some("app.quit"));
+    file_menu.append_section(None, &file_quit);
+    menubar.append_submenu(Some("_File"), &file_menu);
+
+    // Edit
+    let edit_menu = gio::Menu::new();
+    let edit_search = gio::Menu::new();
+    edit_search.append(Some("Find in Catalog…"), Some("win.focus-search"));
+    edit_menu.append_section(None, &edit_search);
+
+    let edit_prefs = gio::Menu::new();
+    edit_prefs.append(Some("Preferences…"), Some("win.preferences"));
+    edit_menu.append_section(None, &edit_prefs);
+    menubar.append_submenu(Some("_Edit"), &edit_menu);
+
+    // View
+    let view_menu = gio::Menu::new();
+    view_menu.append(Some("Drives Dashboard"), Some("win.nav::drives"));
+    view_menu.append(Some("TV & Movies Library"), Some("win.nav::library"));
+    view_menu.append(Some("File Browser"), Some("win.nav::browser"));
+    view_menu.append(Some("Check Drive"), Some("win.nav::check"));
+    view_menu.append(Some("Duplicate Groups"), Some("win.nav::dupes"));
+    view_menu.append(Some("Cloud (Rclone)"), Some("win.nav::cloud"));
+    menubar.append_submenu(Some("_View"), &view_menu);
+
+    // Help
+    let help_menu = gio::Menu::new();
+    help_menu.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
+    help_menu.append(Some("About DriveCrawl"), Some("win.about"));
+    menubar.append_submenu(Some("_Help"), &help_menu);
+
+    menubar
+}
+
 pub fn run_gui(
     db_path: Option<PathBuf>,
     screenshot_dir: Option<PathBuf>,
@@ -47,6 +97,31 @@ pub fn run_gui(
         builder = builder.flags(gio::ApplicationFlags::NON_UNIQUE);
     }
     let app = builder.build();
+
+    app.connect_startup(|application| {
+        let act_quit = gio::SimpleAction::new("quit", None);
+        let app_q = application.clone();
+        act_quit.connect_activate(move |_, _| app_q.quit());
+        application.add_action(&act_quit);
+
+        // Expose Global Menu over D-Bus (org.gtk.Menus / gtk_menubar_object_path)
+        application.set_menubar(Some(&build_global_menubar()));
+
+        application.set_accels_for_action("win.scan-drive", &["<Primary>n"]);
+        application.set_accels_for_action("win.check-drive", &["<Primary>k"]);
+        application.set_accels_for_action("win.refresh", &["<Primary>r", "F5"]);
+        application.set_accels_for_action("win.export-all", &["<Primary>e"]);
+        application.set_accels_for_action("win.focus-search", &["<Primary>f"]);
+        application.set_accels_for_action("win.preferences", &["<Primary>comma"]);
+        application.set_accels_for_action("win.nav::drives", &["<Primary>1"]);
+        application.set_accels_for_action("win.nav::library", &["<Primary>2"]);
+        application.set_accels_for_action("win.nav::browser", &["<Primary>3"]);
+        application.set_accels_for_action("win.nav::check", &["<Primary>4"]);
+        application.set_accels_for_action("win.nav::dupes", &["<Primary>5"]);
+        application.set_accels_for_action("win.nav::cloud", &["<Primary>6"]);
+        application.set_accels_for_action("win.shortcuts", &["<Primary>question"]);
+        application.set_accels_for_action("app.quit", &["<Primary>q"]);
+    });
 
     let cfg = Rc::new(RefCell::new((
         db_path,
@@ -115,6 +190,7 @@ fn build_main_window(
         .default_height(def_h)
         .build();
     window.set_size_request(360, 480);
+    window.set_show_menubar(false);
     window.set_icon_name(Some("drivecrawl"));
 
     let toast_overlay = adw::ToastOverlay::new();
@@ -197,6 +273,7 @@ fn build_main_window(
     let menu = gio::Menu::new();
     menu.append(Some("Preferences…"), Some("win.preferences"));
     menu.append(Some("Export Full Catalog…"), Some("win.export-all"));
+    menu.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     menu.append(Some("About DriveCrawl"), Some("win.about"));
 
     let menu_btn = gtk::MenuButton::builder()
@@ -665,8 +742,68 @@ fn build_main_window(
         });
     }
 
-    // Window actions
+    // Window actions (exposed via Global Menu, HeaderBar menu, and GTK4 accelerators)
     {
+        let act_scan = gio::SimpleAction::new("scan-drive", None);
+        let win_s = Rc::clone(&win_provider);
+        let db_s = db.clone();
+        let toast_s = Rc::clone(&show_toast);
+        let ref_s = Rc::clone(&trigger_refresh_all);
+        act_scan.connect_activate(move |_, _| {
+            let t = Rc::clone(&toast_s);
+            let r = Rc::clone(&ref_s);
+            show_scan_dialog(
+                &win_s(),
+                db_s.clone(),
+                "",
+                "",
+                Rc::new(move |saved| {
+                    t(format!(
+                        "Indexed '{}' ({} files)",
+                        saved.label, saved.file_count
+                    ));
+                    r();
+                }),
+            );
+        });
+        window.add_action(&act_scan);
+
+        let act_check = gio::SimpleAction::new("check-drive", None);
+        let st_chk = stack.clone();
+        act_check.connect_activate(move |_, _| {
+            st_chk.set_visible_child_name("check");
+        });
+        window.add_action(&act_check);
+
+        let act_refresh = gio::SimpleAction::new("refresh", None);
+        let ref_act = Rc::clone(&trigger_refresh_all);
+        act_refresh.connect_activate(move |_, _| ref_act());
+        window.add_action(&act_refresh);
+
+        let act_focus = gio::SimpleAction::new("focus-search", None);
+        let st_f = stack.clone();
+        let bp_f = Rc::clone(&browser_page);
+        let lp_f = Rc::clone(&library_page);
+        let cp_f = Rc::clone(&check_page);
+        act_focus.connect_activate(move |_, _| match st_f.visible_child_name().as_deref() {
+            Some("library") => lp_f.focus_search(),
+            Some("check") => cp_f.focus_search(),
+            _ => {
+                st_f.set_visible_child_name("browser");
+                bp_f.focus_search();
+            }
+        });
+        window.add_action(&act_focus);
+
+        let act_nav = gio::SimpleAction::new("nav", Some(glib::VariantTy::STRING));
+        let st_nav = stack.clone();
+        act_nav.connect_activate(move |_, param| {
+            if let Some(tab) = param.and_then(|v| v.str()) {
+                st_nav.set_visible_child_name(tab);
+            }
+        });
+        window.add_action(&act_nav);
+
         let act_prefs = gio::SimpleAction::new("preferences", None);
         let win_p = Rc::clone(&win_provider);
         let db_p = db.clone();
@@ -727,74 +864,33 @@ fn build_main_window(
         });
         window.add_action(&act_export);
 
+        let act_shortcuts = gio::SimpleAction::new("shortcuts", None);
+        let win_sc = Rc::clone(&win_provider);
+        act_shortcuts.connect_activate(move |_, _| {
+            let body = "\
+Ctrl+N          Scan Drive into Catalog\n\
+Ctrl+K          Open Check Drive Tab\n\
+Ctrl+R / F5     Refresh Drives & View\n\
+Ctrl+E          Export Full Catalog\n\
+Ctrl+F          Find in Catalog / Active Tab\n\
+Ctrl+1 .. 6     Switch Workspace Tab\n\
+Ctrl+,          Preferences\n\
+Ctrl+Q          Quit DriveCrawl";
+            let dlg = adw::AlertDialog::builder()
+                .heading("Keyboard Shortcuts")
+                .body(body)
+                .build();
+            dlg.add_response("close", "Close");
+            dlg.set_default_response(Some("close"));
+            dlg.present(Some(&win_sc()));
+        });
+        window.add_action(&act_shortcuts);
+
         let act_about = gio::SimpleAction::new("about", None);
         let win_a = Rc::clone(&win_provider);
         act_about.connect_activate(move |_, _| show_about_dialog(&win_a()));
         window.add_action(&act_about);
     }
-
-    // Keyboard shortcuts
-    let key_ctrl = gtk::EventControllerKey::new();
-    {
-        let st_k = stack.clone();
-        let bp_k = Rc::clone(&browser_page);
-        let lp_k = Rc::clone(&library_page);
-        let cp_k = Rc::clone(&check_page);
-        let win_k = window.clone();
-        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
-            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
-            if ctrl {
-                match key {
-                    gdk::Key::_1 => {
-                        st_k.set_visible_child_name("drives");
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::_2 => {
-                        st_k.set_visible_child_name("library");
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::_3 => {
-                        st_k.set_visible_child_name("browser");
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::_4 => {
-                        st_k.set_visible_child_name("check");
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::_5 => {
-                        st_k.set_visible_child_name("dupes");
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::_6 => {
-                        st_k.set_visible_child_name("cloud");
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::f => {
-                        match st_k.visible_child_name().as_deref() {
-                            Some("library") => lp_k.focus_search(),
-                            Some("check") => cp_k.focus_search(),
-                            _ => {
-                                st_k.set_visible_child_name("browser");
-                                bp_k.focus_search();
-                            }
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::comma => {
-                        let _ = WidgetExt::activate_action(&win_k, "win.preferences", None);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::q => {
-                        win_k.close();
-                        return glib::Propagation::Stop;
-                    }
-                    _ => {}
-                }
-            }
-            glib::Propagation::Proceed
-        });
-    }
-    window.add_controller(key_ctrl);
 
     // Initial load
     let _ = HashMap::<String, String>::new();

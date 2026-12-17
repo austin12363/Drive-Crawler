@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 NAME="drivecrawl"
-VERSION="3.1.0"
+VERSION="3.2.0"
 
 RPM_TOP="/tmp/drivecrawl-rpmbuild"
 STAGE_DIR="/tmp/${NAME}-${VERSION}"
