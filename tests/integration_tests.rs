@@ -571,6 +571,169 @@ fn test_rclone_parsing_and_cross_drive_annotation() {
     assert_eq!(prog.current_file, "Show.S01E02.1080p.mkv");
 }
 
+#[test]
+fn test_folder_dup_percentages_range_seek_and_cache_invalidation() {
+    let tmp = TempDir::new().unwrap();
+    let db = CatalogDB::open(Some(&tmp.path().join("catalog.db"))).unwrap();
+
+    let drive_a_dir = tmp.path().join("drvA");
+    let drive_b_dir = tmp.path().join("drvB");
+
+    make_file(
+        &drive_a_dir.join("TV/Breaking Bad/Breaking.Bad.S01E01.1080p.mkv"),
+        &[b'a'; 100],
+    );
+    make_file(
+        &drive_a_dir.join("TV/Breaking Bad/Breaking.Bad.S01E02.1080p.mkv"),
+        &[b'b'; 120],
+    );
+    make_file(&drive_a_dir.join("TV2/Other.S01E01.mkv"), &[b'c'; 80]);
+    make_file(&drive_a_dir.join("Backup/Exact.iso"), &[b'x'; 200]);
+    make_file(&drive_a_dir.join("Fresh/Unique.mkv"), &[b'y'; 150]);
+
+    make_file(
+        &drive_b_dir.join("Shows/Breaking.Bad.S01E01.720p.mkv"),
+        &[b'd'; 60],
+    );
+    make_file(&drive_b_dir.join("Mirror/Exact.iso"), &[b'x'; 200]);
+
+    let opts = ScanOptions::new(false);
+    let (files_a, _) =
+        crawl_path::<fn(_)>(&drive_a_dir, "DriveA", &opts, None, None).unwrap();
+    let drv_a = db
+        .save_scan(
+            "DriveA",
+            &drive_a_dir.to_string_lossy(),
+            "UUID-FOLDER-A",
+            "ext4",
+            10_000,
+            5_000,
+            &files_a,
+            true,
+        )
+        .unwrap();
+
+    let (files_b, _) =
+        crawl_path::<fn(_)>(&drive_b_dir, "DriveB", &opts, None, None).unwrap();
+    let drv_b = db
+        .save_scan(
+            "DriveB",
+            &drive_b_dir.to_string_lossy(),
+            "UUID-FOLDER-B",
+            "ext4",
+            10_000,
+            5_000,
+            &files_b,
+            true,
+        )
+        .unwrap();
+
+    let children = db.get_child_folders(drv_a.id, "", false, true, false);
+    assert_eq!(children.len(), 4);
+
+    let backup = children.iter().find(|f| f.name == "Backup").unwrap();
+    assert_eq!(backup.total_file_count, 1);
+    assert_eq!(backup.dup_count, 1);
+    assert_eq!(backup.exact_dup_count, 1);
+    assert_eq!(backup.media_dup_count, 0);
+    assert_eq!(backup.dup_bytes, 200);
+    assert!((backup.dup_percent() - 100.0).abs() < 0.01);
+
+    let fresh = children.iter().find(|f| f.name == "Fresh").unwrap();
+    assert_eq!(fresh.total_file_count, 1);
+    assert_eq!(fresh.dup_count, 0);
+    assert!((fresh.dup_percent() - 0.0).abs() < 0.01);
+
+    let tv = children.iter().find(|f| f.name == "TV").unwrap();
+    assert_eq!(tv.total_file_count, 2);
+    assert_eq!(tv.dup_count, 1);
+    assert_eq!(tv.exact_dup_count, 0);
+    assert_eq!(tv.media_dup_count, 1);
+    assert_eq!(tv.dup_bytes, 100);
+    assert!((tv.dup_percent() - 50.0).abs() < 0.01);
+
+    let tv2 = children.iter().find(|f| f.name == "TV2").unwrap();
+    assert_eq!(tv2.total_file_count, 1);
+    assert_eq!(tv2.dup_count, 0);
+    assert!((tv2.dup_percent() - 0.0).abs() < 0.01);
+
+    let tv_sum = db.get_folder_summary(Some(drv_a.id), "TV", false, true, false);
+    assert_eq!(tv_sum.total_files, 2);
+    assert_eq!(tv_sum.dup_count, 1);
+    assert_eq!(tv_sum.dup_bytes, 100);
+    assert!((tv_sum.dup_percent() - 50.0).abs() < 0.01);
+
+    let root_sum = db.get_folder_summary(Some(drv_a.id), "", false, true, false);
+    assert_eq!(root_sum.total_files, 5);
+    assert_eq!(root_sum.dup_count, 2);
+    assert_eq!(root_sum.dup_bytes, 300);
+    assert!((root_sum.dup_percent() - 40.0).abs() < 0.01);
+
+    // Recursive B-tree range seek on "TV" must NOT match sibling "TV2"
+    let tv_files = db.query_files(
+        Some(drv_a.id),
+        Some("TV"),
+        true,
+        "",
+        None,
+        "all",
+        false,
+        true,
+        false,
+        "name",
+        false,
+        50,
+        0,
+    );
+    assert_eq!(tv_files.len(), 2);
+    assert!(tv_files.iter().all(|f| f.file.rel_path.starts_with("TV/")));
+    assert!(!tv_files.iter().any(|f| f.file.rel_path.starts_with("TV2/")));
+
+    // Paginated Rust dup_filter works with offset + limit
+    let p0 = db.query_files(
+        Some(drv_a.id),
+        None,
+        true,
+        "",
+        None,
+        "dupes",
+        false,
+        true,
+        false,
+        "name",
+        false,
+        1,
+        0,
+    );
+    let p1 = db.query_files(
+        Some(drv_a.id),
+        None,
+        true,
+        "",
+        None,
+        "dupes",
+        false,
+        true,
+        false,
+        "name",
+        false,
+        1,
+        1,
+    );
+    assert_eq!(p0.len(), 1);
+    assert_eq!(p1.len(), 1);
+    assert_ne!(p0[0].file.name, p1[0].file.name);
+
+    // Cache invalidation: removing Mirror/Exact.iso on DriveB clears Backup 100% -> 0%
+    let b_exact = db.get_file_by_rel_path(drv_b.id, "Mirror/Exact.iso").unwrap();
+    assert!(db.delete_file_record(b_exact.id.unwrap()).unwrap());
+
+    let children_after = db.get_child_folders(drv_a.id, "", false, true, false);
+    let backup_after = children_after.iter().find(|f| f.name == "Backup").unwrap();
+    assert_eq!(backup_after.dup_count, 0);
+    assert!((backup_after.dup_percent() - 0.0).abs() < 0.01);
+}
+
 #[allow(dead_code)]
 fn _unused_media_info_check() -> MediaInfo {
     MediaInfo::default()

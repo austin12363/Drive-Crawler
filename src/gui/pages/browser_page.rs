@@ -1,18 +1,45 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk4 as gtk;
-use gtk::{gio, pango, prelude::*};
+use gtk::{gio, glib, pango, prelude::*};
 use libadwaita as adw;
 
 use crate::db::CatalogDB;
 use crate::exporter::export_file_rows;
 use crate::gui::models::FileRowData;
-use crate::gui::style::make_status_pill;
+use crate::gui::style::{make_status_pill, update_status_pill};
 use crate::gui::widgets::{build_file_column_view, FileInspectorPanel};
-use crate::models::{format_size, DriveRecord, FileRecord, FileWithStatus, MatchEntry};
+use crate::models::{
+    format_size, DriveRecord, FileRecord, FileWithStatus, FolderRecord, FolderSummary, MatchEntry,
+};
 
+struct BrowserLoadResult {
+    drive_id: Option<i64>,
+    selected_folder: String,
+    reload_folders: bool,
+    clear_inspector: bool,
+    folders: Vec<FolderRecord>,
+    summary: FolderSummary,
+    rows: Vec<FileWithStatus>,
+}
+
+fn format_folder_pct(dup_count: u64, total_files: u64, pct: f64) -> (&'static str, &'static str, String) {
+    if total_files == 0 {
+        ("muted", "dc-folder-bar-unique", "Empty".to_string())
+    } else if dup_count == 0 {
+        ("unique", "dc-folder-bar-unique", "0% dup".to_string())
+    } else if dup_count >= total_files || pct >= 99.95 {
+        ("exact", "dc-folder-bar-exact", "100% dup".to_string())
+    } else if pct < 1.0 {
+        ("media", "dc-folder-bar-media", "<1% dup".to_string())
+    } else {
+        ("media", "dc-folder-bar-media", format!("{pct:.0}% dup"))
+    }
+}
+
+#[derive(Clone)]
 pub struct BrowserPage {
     pub widget: adw::OverlaySplitView,
     pub store: gio::ListStore,
@@ -28,6 +55,8 @@ pub struct BrowserPage {
     folder_listbox: gtk::ListBox,
     search_entry: gtk::SearchEntry,
     count_lbl: gtk::Label,
+    summary_pill: gtk::Label,
+    summary_bar: gtk::ProgressBar,
     inspector: FileInspectorPanel,
     chip_btns: Vec<(&'static str, gtk::ToggleButton)>,
     drives_cache: Rc<RefCell<Vec<DriveRecord>>>,
@@ -38,7 +67,9 @@ pub struct BrowserPage {
     media_filter: Rc<RefCell<Option<String>>>,
     search_text: Rc<RefCell<String>>,
     current_rows: Rc<RefCell<Vec<FileWithStatus>>>,
-    suppress_dd: Rc<std::cell::Cell<bool>>,
+    suppress_dd: Rc<Cell<bool>>,
+    load_gen: Rc<Cell<u64>>,
+    search_debounce_gen: Rc<Cell<u64>>,
 }
 
 impl BrowserPage {
@@ -52,7 +83,7 @@ impl BrowserPage {
     ) -> Self {
         let widget = adw::OverlaySplitView::builder()
             .min_sidebar_width(220.0)
-            .max_sidebar_width(300.0)
+            .max_sidebar_width(320.0)
             .sidebar_width_fraction(0.28)
             .build();
 
@@ -151,10 +182,28 @@ impl BrowserPage {
         }
         right.append(&chip_box);
 
+        let summary_card = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        summary_card.add_css_class("dc-folder-summary");
+
+        let summary_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let count_lbl = gtk::Label::new(None);
         count_lbl.set_xalign(0.0);
+        count_lbl.set_hexpand(true);
+        count_lbl.set_ellipsize(pango::EllipsizeMode::End);
         count_lbl.add_css_class("dim-label");
-        right.append(&count_lbl);
+        summary_row.append(&count_lbl);
+
+        let summary_pill = make_status_pill("muted", Some("Loading…"));
+        summary_pill.set_ellipsize(pango::EllipsizeMode::End);
+        summary_row.append(&summary_pill);
+        summary_card.append(&summary_row);
+
+        let summary_bar = gtk::ProgressBar::new();
+        summary_bar.add_css_class("dc-folder-bar");
+        summary_bar.add_css_class("dc-folder-bar-unique");
+        summary_bar.set_fraction(0.0);
+        summary_card.append(&summary_bar);
+        right.append(&summary_card);
 
         let inspector = FileInspectorPanel::new(on_verify_hash, on_cleanup);
 
@@ -210,6 +259,8 @@ impl BrowserPage {
             folder_listbox,
             search_entry,
             count_lbl,
+            summary_pill,
+            summary_bar,
             inspector,
             chip_btns,
             drives_cache: Rc::new(RefCell::new(Vec::new())),
@@ -220,7 +271,9 @@ impl BrowserPage {
             media_filter: Rc::new(RefCell::new(None)),
             search_text: Rc::new(RefCell::new(String::new())),
             current_rows: Rc::new(RefCell::new(Vec::new())),
-            suppress_dd: Rc::new(std::cell::Cell::new(false)),
+            suppress_dd: Rc::new(Cell::new(false)),
+            load_gen: Rc::new(Cell::new(0)),
+            search_debounce_gen: Rc::new(Cell::new(0)),
         };
         page.connect_signals(exp_btn);
         page.refresh();
@@ -240,6 +293,13 @@ impl BrowserPage {
         *self.selected_drive_id.borrow_mut() = Some(drive_id);
         self.selected_folder.borrow_mut().clear();
         self.refresh();
+    }
+
+    pub fn select_first_drive(&self) {
+        let first_id = self.drives_cache.borrow().first().map(|d| d.id);
+        if let Some(did) = first_id {
+            self.select_drive(did);
+        }
     }
 
     pub fn set_filter_mode(&self, key: &str) {
@@ -274,297 +334,330 @@ impl BrowserPage {
         }
         self.suppress_dd.set(false);
 
-        Self::reload_folders_inner(
-            &self.db,
-            *self.selected_drive_id.borrow(),
-            &self.selected_folder.borrow(),
-            &self.folder_crumb,
-            &self.up_btn,
-            &self.folder_listbox,
-        );
-        Self::reload_table_inner(
-            &self.db,
-            *self.selected_drive_id.borrow(),
-            &self.selected_folder.borrow(),
-            &self.search_text.borrow(),
-            self.media_filter.borrow().as_deref(),
-            &self.dup_filter.borrow(),
-            &self.store,
-            &self.count_lbl,
-            &self.current_rows,
-            &self.inspector,
-        );
+        self.schedule_load(true, true);
     }
 
-    fn reload_folders_inner(
-        db: &CatalogDB,
-        drive_id: Option<i64>,
-        selected_folder: &str,
-        crumb: &gtk::Label,
-        up_btn: &gtk::Button,
-        listbox: &gtk::ListBox,
-    ) {
-        while let Some(ch) = listbox.first_child() {
-            listbox.remove(&ch);
+    fn update_crumb_and_up(&self, drive_id: Option<i64>, selected_folder: &str) {
+        if drive_id.is_none() {
+            self.folder_crumb.set_text("All Cataloged Drives");
+            self.up_btn.set_sensitive(false);
+        } else {
+            self.folder_crumb.set_text(&if selected_folder.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{selected_folder}")
+            });
+            self.up_btn.set_sensitive(!selected_folder.is_empty());
         }
-        let Some(did) = drive_id else {
-            crumb.set_text("All Cataloged Drives");
-            up_btn.set_sensitive(false);
-            let hint = gtk::Label::new(Some("Select a specific drive above to browse its folders."));
+    }
+
+    fn render_folders(&self, drive_id: Option<i64>, selected_folder: &str, children: Vec<FolderRecord>) {
+        while let Some(ch) = self.folder_listbox.first_child() {
+            self.folder_listbox.remove(&ch);
+        }
+        self.update_crumb_and_up(drive_id, selected_folder);
+
+        if drive_id.is_none() {
+            let hint = gtk::Label::new(Some(
+                "Select a specific drive above to browse its folder tree and duplicate %.",
+            ));
             hint.set_wrap(true);
             hint.add_css_class("dim-label");
             hint.set_margin_top(12);
             hint.set_margin_bottom(12);
             hint.set_margin_start(10);
             hint.set_margin_end(10);
-            listbox.append(&hint);
+            self.folder_listbox.append(&hint);
             return;
-        };
+        }
 
-        crumb.set_text(&if selected_folder.is_empty() {
-            "/".to_string()
-        } else {
-            format!("/{selected_folder}")
-        });
-        up_btn.set_sensitive(!selected_folder.is_empty());
-
-        let s = db.get_settings();
-        let children = db.get_child_folders(
-            did,
-            selected_folder,
-            s.case_sensitive,
-            s.ignore_empty_files,
-            s.include_within_drive,
-        );
         if children.is_empty() {
             let empty = gtk::Label::new(Some("No subfolders here"));
             empty.add_css_class("dim-label");
             empty.set_margin_top(12);
             empty.set_margin_bottom(12);
-            listbox.append(&empty);
+            self.folder_listbox.append(&empty);
             return;
         }
+
         for f in children {
-            let bx = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            bx.set_margin_top(6);
-            bx.set_margin_bottom(6);
-            bx.set_margin_start(8);
-            bx.set_margin_end(8);
-            bx.append(&gtk::Image::from_icon_name("folder-symbolic"));
+            let pct = f.dup_percent();
+            let (pill_kind, bar_cls, pill_text) =
+                format_folder_pct(f.dup_count, f.total_file_count, pct);
+
+            let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            vbox.set_margin_top(6);
+            vbox.set_margin_bottom(6);
+            vbox.set_margin_start(8);
+            vbox.set_margin_end(8);
+
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let icon = gtk::Image::from_icon_name("folder-symbolic");
+            icon.set_valign(gtk::Align::Center);
+            top.append(&icon);
+
+            let txt_box = gtk::Box::new(gtk::Orientation::Vertical, 1);
+            txt_box.set_hexpand(true);
 
             let nm = gtk::Label::new(Some(&f.name));
             nm.set_xalign(0.0);
             nm.set_ellipsize(pango::EllipsizeMode::End);
-            nm.set_hexpand(true);
-            bx.append(&nm);
+            txt_box.append(&nm);
 
-            let sz = gtk::Label::new(Some(&format_size(f.total_bytes)));
-            sz.add_css_class("dim-label");
-            bx.append(&sz);
+            let meta_txt = if f.dup_count > 0 {
+                format!(
+                    "{}/{} dupes · {}",
+                    f.dup_count,
+                    f.total_file_count,
+                    format_size(f.total_bytes)
+                )
+            } else {
+                format!(
+                    "{} files · {}",
+                    f.total_file_count,
+                    format_size(f.total_bytes)
+                )
+            };
+            let meta_lbl = gtk::Label::new(Some(&meta_txt));
+            meta_lbl.set_xalign(0.0);
+            meta_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            meta_lbl.add_css_class("dim-label");
+            meta_lbl.add_css_class("caption");
+            txt_box.append(&meta_lbl);
 
-            if f.dup_count > 0 {
-                bx.append(&make_status_pill(
-                    "media",
-                    Some(&format!("{} dup", f.dup_count)),
-                ));
-            }
+            top.append(&txt_box);
+
+            let pill = make_status_pill(pill_kind, Some(&pill_text));
+            top.append(&pill);
+            vbox.append(&top);
+
+            let bar = gtk::ProgressBar::new();
+            bar.add_css_class("dc-folder-bar");
+            bar.add_css_class(bar_cls);
+            bar.set_fraction((pct / 100.0).clamp(0.0, 1.0));
+            vbox.append(&bar);
+
             let row = gtk::ListBoxRow::new();
-            row.set_child(Some(&bx));
+            row.set_child(Some(&vbox));
             row.set_widget_name(&f.rel_path);
-            listbox.append(&row);
+            row.set_tooltip_text(Some(&format!(
+                "{}: {:.1}% already exists ({}/{} files · {} exact, {} same media · {} of {})",
+                f.name,
+                pct,
+                f.dup_count,
+                f.total_file_count,
+                f.exact_dup_count,
+                f.media_dup_count,
+                format_size(f.dup_bytes),
+                format_size(f.total_bytes),
+            )));
+            self.folder_listbox.append(&row);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn reload_table_inner(
-        db: &CatalogDB,
+    fn render_summary(
+        &self,
         drive_id: Option<i64>,
         selected_folder: &str,
-        search: &str,
-        media_type: Option<&str>,
-        dup_filter: &str,
-        store: &gio::ListStore,
-        count_lbl: &gtk::Label,
-        current_rows: &Rc<RefCell<Vec<FileWithStatus>>>,
-        inspector: &FileInspectorPanel,
+        row_count: usize,
+        summary: &FolderSummary,
     ) {
-        let s = db.get_settings();
-        let parent_dir = if selected_folder.is_empty() {
-            None
-        } else {
-            Some(selected_folder)
-        };
-        let rows = db.query_files(
-            drive_id,
-            parent_dir,
-            true,
-            search,
-            media_type,
-            dup_filter,
-            s.case_sensitive,
-            s.ignore_empty_files,
-            s.include_within_drive,
-            "name",
-            false,
-            2000,
-            0,
-        );
-        let items: Vec<gtk::glib::BoxedAnyObject> = rows
-            .iter()
-            .map(|r| {
-                gtk::glib::BoxedAnyObject::new(FileRowData {
-                    file: r.file.clone(),
-                    status: r.status,
-                    matched_drives: r.matched_drives.clone(),
-                    matches: Vec::new(),
-                })
-            })
-            .collect();
-        store.splice(0, store.n_items(), &items);
-        let fld_txt = if selected_folder.is_empty() {
+        let loc_lbl = if drive_id.is_none() {
+            "all drives".to_string()
+        } else if selected_folder.is_empty() {
             "/".to_string()
         } else {
             format!("/{selected_folder}")
         };
-        count_lbl.set_text(&format!("Showing {} file(s) in {fld_txt}", rows.len()));
-        *current_rows.borrow_mut() = rows;
-        inspector.clear_selection();
+        self.count_lbl
+            .set_text(&format!("Showing {row_count} file(s) in {loc_lbl}"));
+
+        let pct = summary.dup_percent();
+        let (pill_kind, bar_cls, pct_lbl) =
+            format_folder_pct(summary.dup_count, summary.total_files, pct);
+        if summary.total_files == 0 {
+            update_status_pill(&self.summary_pill, "muted", Some("No files"));
+        } else if summary.dup_count == 0 {
+            update_status_pill(&self.summary_pill, "unique", Some("0% dup · All unique"));
+        } else {
+            let txt = format!(
+                "{} · {}/{} ({})",
+                pct_lbl,
+                summary.dup_count,
+                summary.total_files,
+                format_size(summary.dup_bytes)
+            );
+            update_status_pill(&self.summary_pill, pill_kind, Some(&txt));
+        }
+
+        for cls in [
+            "dc-folder-bar-exact",
+            "dc-folder-bar-media",
+            "dc-folder-bar-unique",
+        ] {
+            self.summary_bar.remove_css_class(cls);
+        }
+        self.summary_bar.add_css_class(bar_cls);
+        self.summary_bar
+            .set_fraction((pct / 100.0).clamp(0.0, 1.0));
+    }
+
+    fn schedule_load(&self, reload_folders: bool, clear_inspector: bool) {
+        let next_gen = self.load_gen.get().wrapping_add(1);
+        self.load_gen.set(next_gen);
+
+        let drive_id = *self.selected_drive_id.borrow();
+        let fld = self.selected_folder.borrow().clone();
+        let search = self.search_text.borrow().clone();
+        let media_filter = self.media_filter.borrow().clone();
+        let dup_filter = self.dup_filter.borrow().clone();
+
+        if reload_folders {
+            self.update_crumb_and_up(drive_id, &fld);
+        }
+
+        let db = self.db.clone();
+        let (tx, rx) = async_channel::bounded::<BrowserLoadResult>(1);
+
+        std::thread::spawn(move || {
+            let s = db.get_settings();
+            let folders = if reload_folders {
+                if let Some(did) = drive_id {
+                    db.get_child_folders(
+                        did,
+                        &fld,
+                        s.case_sensitive,
+                        s.ignore_empty_files,
+                        s.include_within_drive,
+                    )
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+            let summary = db.get_folder_summary(
+                drive_id,
+                &fld,
+                s.case_sensitive,
+                s.ignore_empty_files,
+                s.include_within_drive,
+            );
+
+            let p_opt = if fld.is_empty() {
+                None
+            } else {
+                Some(fld.as_str())
+            };
+            let rows = db.query_files(
+                drive_id,
+                p_opt,
+                true,
+                &search,
+                media_filter.as_deref(),
+                &dup_filter,
+                s.case_sensitive,
+                s.ignore_empty_files,
+                s.include_within_drive,
+                "name",
+                false,
+                2000,
+                0,
+            );
+
+            let _ = tx.send_blocking(BrowserLoadResult {
+                drive_id,
+                selected_folder: fld,
+                reload_folders,
+                clear_inspector,
+                folders,
+                summary,
+                rows,
+            });
+        });
+
+        let page = self.clone();
+        glib::spawn_future_local(async move {
+            let Ok(res) = rx.recv().await else {
+                return;
+            };
+            if page.load_gen.get() != next_gen {
+                return;
+            }
+            if res.reload_folders {
+                let is_leaf = res.drive_id.is_some()
+                    && !res.selected_folder.is_empty()
+                    && res.folders.is_empty();
+                page.render_folders(res.drive_id, &res.selected_folder, res.folders);
+                if page.widget.is_collapsed() && is_leaf {
+                    page.widget.set_show_sidebar(false);
+                }
+            }
+
+            let items: Vec<glib::BoxedAnyObject> = res
+                .rows
+                .iter()
+                .map(|r| {
+                    glib::BoxedAnyObject::new(FileRowData {
+                        file: r.file.clone(),
+                        status: r.status,
+                        matched_drives: r.matched_drives.clone(),
+                        matches: Vec::new(),
+                    })
+                })
+                .collect();
+
+            page.render_summary(
+                res.drive_id,
+                &res.selected_folder,
+                res.rows.len(),
+                &res.summary,
+            );
+            page.store.splice(0, page.store.n_items(), &items);
+            *page.current_rows.borrow_mut() = res.rows;
+            if res.clear_inspector {
+                page.inspector.clear_selection();
+            }
+        });
     }
 
     fn connect_signals(&self, exp_btn: gtk::Button) {
         // Drive dropdown
         {
-            let sup = Rc::clone(&self.suppress_dd);
-            let ids = Rc::clone(&self.drive_ids_ordered);
-            let sel_did = Rc::clone(&self.selected_drive_id);
-            let sel_fld = Rc::clone(&self.selected_folder);
-            let db = self.db.clone();
-            let crumb = self.folder_crumb.clone();
-            let up = self.up_btn.clone();
-            let lb = self.folder_listbox.clone();
-            let st = self.store.clone();
-            let cl = self.count_lbl.clone();
-            let cr = Rc::clone(&self.current_rows);
-            let srch = Rc::clone(&self.search_text);
-            let mf = Rc::clone(&self.media_filter);
-            let df = Rc::clone(&self.dup_filter);
-
+            let page = self.clone();
             self.drive_dropdown.connect_selected_notify(move |dd| {
-                if sup.get() {
+                if page.suppress_dd.get() {
                     return;
                 }
                 let idx = dd.selected() as usize;
-                let new_id = ids.borrow().get(idx).copied().flatten();
-                if new_id != *sel_did.borrow() {
-                    *sel_did.borrow_mut() = new_id;
-                    sel_fld.borrow_mut().clear();
-                    Self::reload_folders_inner(&db, new_id, "", &crumb, &up, &lb);
-                    let s = db.get_settings();
-                    let rows = db.query_files(
-                        new_id,
-                        None,
-                        true,
-                        &srch.borrow(),
-                        mf.borrow().as_deref(),
-                        &df.borrow(),
-                        s.case_sensitive,
-                        s.ignore_empty_files,
-                        s.include_within_drive,
-                        "name",
-                        false,
-                        2000,
-                        0,
-                    );
-                    let items: Vec<gtk::glib::BoxedAnyObject> = rows
-                        .iter()
-                        .map(|r| {
-                            gtk::glib::BoxedAnyObject::new(FileRowData {
-                                file: r.file.clone(),
-                                status: r.status,
-                                matched_drives: r.matched_drives.clone(),
-                                matches: Vec::new(),
-                            })
-                        })
-                        .collect();
-                    st.splice(0, st.n_items(), &items);
-                    cl.set_text(&format!("Showing {} file(s) in /", rows.len()));
-                    *cr.borrow_mut() = rows;
+                let new_id = page.drive_ids_ordered.borrow().get(idx).copied().flatten();
+                if new_id != *page.selected_drive_id.borrow() {
+                    *page.selected_drive_id.borrow_mut() = new_id;
+                    page.selected_folder.borrow_mut().clear();
+                    page.schedule_load(true, true);
                 }
             });
         }
 
         // Folder activated
         {
-            let sel_did = Rc::clone(&self.selected_drive_id);
-            let sel_fld = Rc::clone(&self.selected_folder);
-            let db = self.db.clone();
-            let crumb = self.folder_crumb.clone();
-            let up = self.up_btn.clone();
-            let lb = self.folder_listbox.clone();
-            let st = self.store.clone();
-            let cl = self.count_lbl.clone();
-            let cr = Rc::clone(&self.current_rows);
-            let srch = Rc::clone(&self.search_text);
-            let mf = Rc::clone(&self.media_filter);
-            let df = Rc::clone(&self.dup_filter);
-
+            let page = self.clone();
             self.folder_listbox.connect_row_activated(move |_, row| {
                 let rel = row.widget_name().to_string();
                 if rel.is_empty() {
                     return;
                 }
-                *sel_fld.borrow_mut() = rel.clone();
-                Self::reload_folders_inner(&db, *sel_did.borrow(), &rel, &crumb, &up, &lb);
-                let s = db.get_settings();
-                let rows = db.query_files(
-                    *sel_did.borrow(),
-                    Some(&rel),
-                    true,
-                    &srch.borrow(),
-                    mf.borrow().as_deref(),
-                    &df.borrow(),
-                    s.case_sensitive,
-                    s.ignore_empty_files,
-                    s.include_within_drive,
-                    "name",
-                    false,
-                    2000,
-                    0,
-                );
-                let items: Vec<gtk::glib::BoxedAnyObject> = rows
-                    .iter()
-                    .map(|r| {
-                        gtk::glib::BoxedAnyObject::new(FileRowData {
-                            file: r.file.clone(),
-                            status: r.status,
-                            matched_drives: r.matched_drives.clone(),
-                            matches: Vec::new(),
-                        })
-                    })
-                    .collect();
-                st.splice(0, st.n_items(), &items);
-                cl.set_text(&format!("Showing {} file(s) in /{rel}", rows.len()));
-                *cr.borrow_mut() = rows;
+                *page.selected_folder.borrow_mut() = rel;
+                page.schedule_load(true, true);
             });
         }
 
         // Up button
         {
-            let sel_did = Rc::clone(&self.selected_drive_id);
-            let sel_fld = Rc::clone(&self.selected_folder);
-            let db = self.db.clone();
-            let crumb = self.folder_crumb.clone();
-            let up = self.up_btn.clone();
-            let lb = self.folder_listbox.clone();
-            let st = self.store.clone();
-            let cl = self.count_lbl.clone();
-            let cr = Rc::clone(&self.current_rows);
-            let srch = Rc::clone(&self.search_text);
-            let mf = Rc::clone(&self.media_filter);
-            let df = Rc::clone(&self.dup_filter);
-
+            let page = self.clone();
             self.up_btn.connect_clicked(move |_| {
-                let cur = sel_fld.borrow().clone();
+                let cur = page.selected_folder.borrow().clone();
                 if cur.is_empty() {
                     return;
                 }
@@ -572,182 +665,64 @@ impl BrowserPage {
                     .rsplit_once('/')
                     .map(|(p, _)| p.to_string())
                     .unwrap_or_default();
-                *sel_fld.borrow_mut() = parent.clone();
-                Self::reload_folders_inner(&db, *sel_did.borrow(), &parent, &crumb, &up, &lb);
-                let s = db.get_settings();
-                let p_opt = if parent.is_empty() {
-                    None
-                } else {
-                    Some(parent.as_str())
-                };
-                let rows = db.query_files(
-                    *sel_did.borrow(),
-                    p_opt,
-                    true,
-                    &srch.borrow(),
-                    mf.borrow().as_deref(),
-                    &df.borrow(),
-                    s.case_sensitive,
-                    s.ignore_empty_files,
-                    s.include_within_drive,
-                    "name",
-                    false,
-                    2000,
-                    0,
-                );
-                let items: Vec<gtk::glib::BoxedAnyObject> = rows
-                    .iter()
-                    .map(|r| {
-                        gtk::glib::BoxedAnyObject::new(FileRowData {
-                            file: r.file.clone(),
-                            status: r.status,
-                            matched_drives: r.matched_drives.clone(),
-                            matches: Vec::new(),
-                        })
-                    })
-                    .collect();
-                st.splice(0, st.n_items(), &items);
-                let lbl = if parent.is_empty() {
-                    "/".to_string()
-                } else {
-                    format!("/{parent}")
-                };
-                cl.set_text(&format!("Showing {} file(s) in {lbl}", rows.len()));
-                *cr.borrow_mut() = rows;
+                *page.selected_folder.borrow_mut() = parent;
+                page.schedule_load(true, true);
             });
         }
 
-        // Search entry
+        // Search entry (120ms debounce so rapid typing never queues redundant queries)
         {
-            let sel_did = Rc::clone(&self.selected_drive_id);
-            let sel_fld = Rc::clone(&self.selected_folder);
-            let db = self.db.clone();
-            let st = self.store.clone();
-            let cl = self.count_lbl.clone();
-            let cr = Rc::clone(&self.current_rows);
-            let srch = Rc::clone(&self.search_text);
-            let mf = Rc::clone(&self.media_filter);
-            let df = Rc::clone(&self.dup_filter);
-
+            let page = self.clone();
             self.search_entry.connect_search_changed(move |entry| {
                 let txt = entry.text().to_string();
-                *srch.borrow_mut() = txt.clone();
-                let s = db.get_settings();
-                let fld = sel_fld.borrow().clone();
-                let p_opt = if fld.is_empty() {
-                    None
-                } else {
-                    Some(fld.as_str())
-                };
-                let rows = db.query_files(
-                    *sel_did.borrow(),
-                    p_opt,
-                    true,
-                    &txt,
-                    mf.borrow().as_deref(),
-                    &df.borrow(),
-                    s.case_sensitive,
-                    s.ignore_empty_files,
-                    s.include_within_drive,
-                    "name",
-                    false,
-                    2000,
-                    0,
+                *page.search_text.borrow_mut() = txt;
+                let sgen = page.search_debounce_gen.get().wrapping_add(1);
+                page.search_debounce_gen.set(sgen);
+                let page_c = page.clone();
+                glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(120),
+                    move || {
+                        if page_c.search_debounce_gen.get() == sgen {
+                            page_c.schedule_load(false, false);
+                        }
+                    },
                 );
-                let items: Vec<gtk::glib::BoxedAnyObject> = rows
-                    .iter()
-                    .map(|r| {
-                        gtk::glib::BoxedAnyObject::new(FileRowData {
-                            file: r.file.clone(),
-                            status: r.status,
-                            matched_drives: r.matched_drives.clone(),
-                            matches: Vec::new(),
-                        })
-                    })
-                    .collect();
-                st.splice(0, st.n_items(), &items);
-                cl.set_text(&format!("Showing {} file(s)", rows.len()));
-                *cr.borrow_mut() = rows;
             });
         }
 
-        // Chips
-        let chips_all = self.chip_btns.clone();
+        // Filter chips
         for (key, btn) in &self.chip_btns {
             let key_s = *key;
-            let chips_c = chips_all.clone();
-            let sel_did = Rc::clone(&self.selected_drive_id);
-            let sel_fld = Rc::clone(&self.selected_folder);
-            let db = self.db.clone();
-            let st = self.store.clone();
-            let cl = self.count_lbl.clone();
-            let cr = Rc::clone(&self.current_rows);
-            let srch = Rc::clone(&self.search_text);
-            let mf = Rc::clone(&self.media_filter);
-            let df = Rc::clone(&self.dup_filter);
-
+            let page = self.clone();
             btn.connect_toggled(move |b| {
                 if !b.is_active() {
                     return;
                 }
                 match key_s {
                     "all" => {
-                        *df.borrow_mut() = "all".to_string();
-                        *mf.borrow_mut() = None;
+                        *page.dup_filter.borrow_mut() = "all".to_string();
+                        *page.media_filter.borrow_mut() = None;
                     }
                     "tv" | "movie" => {
-                        *mf.borrow_mut() = Some(key_s.to_string());
+                        *page.media_filter.borrow_mut() = Some(key_s.to_string());
                     }
                     other => {
-                        *df.borrow_mut() = other.to_string();
+                        *page.dup_filter.borrow_mut() = other.to_string();
                     }
                 }
-                for (k, cb) in &chips_c {
+                for (k, cb) in &page.chip_btns {
                     let want = match *k {
-                        "all" => *df.borrow() == "all" && mf.borrow().is_none(),
-                        "tv" | "movie" => mf.borrow().as_deref() == Some(*k),
-                        other => *df.borrow() == other,
+                        "all" => {
+                            *page.dup_filter.borrow() == "all" && page.media_filter.borrow().is_none()
+                        }
+                        "tv" | "movie" => page.media_filter.borrow().as_deref() == Some(*k),
+                        other => *page.dup_filter.borrow() == other,
                     };
                     if cb.is_active() != want {
                         cb.set_active(want);
                     }
                 }
-                let s = db.get_settings();
-                let fld = sel_fld.borrow().clone();
-                let p_opt = if fld.is_empty() {
-                    None
-                } else {
-                    Some(fld.as_str())
-                };
-                let rows = db.query_files(
-                    *sel_did.borrow(),
-                    p_opt,
-                    true,
-                    &srch.borrow(),
-                    mf.borrow().as_deref(),
-                    &df.borrow(),
-                    s.case_sensitive,
-                    s.ignore_empty_files,
-                    s.include_within_drive,
-                    "name",
-                    false,
-                    2000,
-                    0,
-                );
-                let items: Vec<gtk::glib::BoxedAnyObject> = rows
-                    .iter()
-                    .map(|r| {
-                        gtk::glib::BoxedAnyObject::new(FileRowData {
-                            file: r.file.clone(),
-                            status: r.status,
-                            matched_drives: r.matched_drives.clone(),
-                            matches: Vec::new(),
-                        })
-                    })
-                    .collect();
-                st.splice(0, st.n_items(), &items);
-                cl.set_text(&format!("Showing {} file(s)", rows.len()));
-                *cr.borrow_mut() = rows;
+                page.schedule_load(false, false);
             });
         }
 

@@ -96,6 +96,39 @@ pub struct FolderRecord {
     pub total_file_count: u64,
     pub total_bytes: u64,
     pub dup_count: u64,
+    pub exact_dup_count: u64,
+    pub media_dup_count: u64,
+    pub dup_bytes: u64,
+}
+
+impl FolderRecord {
+    pub fn dup_percent(&self) -> f64 {
+        if self.total_file_count == 0 {
+            0.0
+        } else {
+            ((self.dup_count as f64 / self.total_file_count as f64) * 100.0).clamp(0.0, 100.0)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FolderSummary {
+    pub total_files: u64,
+    pub total_bytes: u64,
+    pub dup_count: u64,
+    pub exact_dup_count: u64,
+    pub media_dup_count: u64,
+    pub dup_bytes: u64,
+}
+
+impl FolderSummary {
+    pub fn dup_percent(&self) -> f64 {
+        if self.total_files == 0 {
+            0.0
+        } else {
+            ((self.dup_count as f64 / self.total_files as f64) * 100.0).clamp(0.0, 100.0)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

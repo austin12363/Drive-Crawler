@@ -957,6 +957,7 @@ Ctrl+Q          Quit DriveCrawl";
         let w = window.clone();
         let st = stack.clone();
         let lp = Rc::clone(&library_page);
+        let bp_ss = Rc::clone(&browser_page);
         let cp = Rc::clone(&check_page);
         let up = Rc::clone(&dupes_page);
         let to_log = toast_overlay.clone();
@@ -998,11 +999,14 @@ Ctrl+Q          Quit DriveCrawl";
                     capture_window_png(&w3, &d3.join(format!("{prefix}library.png")));
 
                     st3.set_visible_child_name("browser");
+                    if !screenshot_mobile {
+                        bp_ss.select_first_drive();
+                    }
                     w3.queue_draw();
                     let w4 = w3.clone();
                     let d4 = d3.clone();
                     let st4 = st3.clone();
-                    glib::timeout_add_local_once(std::time::Duration::from_millis(550), move || {
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(650), move || {
                         log_min_w(&w4, "browser");
                         if !screenshot_mobile {
                             capture_window_png(&w4, &d4.join("browser.png"));

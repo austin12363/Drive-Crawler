@@ -29,8 +29,8 @@ Automatically groups TV episodes across all cataloged drives by series and seaso
 
 ![DriveCrawl TV & Movies Library](docs/screenshots/library.png)
 
-### File & Folder Browser (Instant SQLite FTS5 Search)
-Browse folder trees and search hundreds of thousands of indexed files instantaneously with **SQLite FTS5**, filter pills (`TV Shows`, `Movies`, `Duplicates`, `Exact`, `Same Media`, `Unique`), quality tags, and per-file cross-drive inspector.
+### File & Folder Browser (Instant Cached Tree & Duplicate Percentages)
+Browse folder trees with **precomputed per-folder duplicate percentages** (`0% dup` / `64% dup` / `100% dup`) + visual progress bars on every folder, non-blocking async loading, instant **SQLite FTS5** search, filter pills (`TV Shows`, `Movies`, `Duplicates`, `Exact`, `Same Media`, `Unique`), quality tags, and per-file cross-drive inspector.
 
 ![DriveCrawl File Browser](docs/screenshots/browser.png)
 
@@ -81,14 +81,14 @@ Grab the latest pre-built binaries and packages from the [**Releases Page**](htt
 
 ### Fedora Linux (`.rpm`)
 ```bash
-sudo dnf install ./drivecrawl-3.2.0-1.fc45.x86_64.rpm
+sudo dnf install ./drivecrawl-3.3.0-1.fc45.x86_64.rpm
 ```
 This installs `/usr/bin/drivecrawl`, the GNOME application menu launcher (`drivecrawl.desktop`), and SVG icons.
 
 ### Portable Linux x86\_64 Archive (`.tar.gz`)
 ```bash
-tar -xzf drivecrawl-v3.2.0-linux-x86_64.tar.gz
-./drivecrawl-v3.2.0-linux-x86_64/drivecrawl
+tar -xzf drivecrawl-v3.3.0-linux-x86_64.tar.gz
+./drivecrawl-v3.3.0-linux-x86_64/drivecrawl
 ```
 *(Requires system runtime libraries `gtk4`, `libadwaita`, `sqlite-libs`, and optionally `rclone` for cloud transfers.)*
 
@@ -143,7 +143,7 @@ cargo build --release
 ### Build `.rpm` Package Locally
 ```bash
 bash scripts/build-rpm.sh
-# Outputs: dist/drivecrawl-3.2.0-1.fc*.x86_64.rpm and dist/drivecrawl-3.2.0-1.fc*.src.rpm
+# Outputs: dist/drivecrawl-3.3.0-1.fc*.x86_64.rpm and dist/drivecrawl-3.3.0-1.fc*.src.rpm
 ```
 
 ---
@@ -153,8 +153,8 @@ bash scripts/build-rpm.sh
 Pushing a version tag (`v*`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which runs all Rust release tests, builds the Fedora `x86_64` `.rpm`, `.src.rpm`, portable `.tar.gz`, and `SHA256SUMS.txt`, and publishes a GitHub Release automatically:
 
 ```bash
-git tag v3.2.0
-git push origin v3.2.0
+git tag v3.3.0
+git push origin v3.3.0
 ```
 
 ## License

@@ -103,6 +103,40 @@ pub const APP_CSS: &str = r#"
     font-size: 12px;
     font-weight: 600;
 }
+
+.dc-folder-bar {
+    min-height: 4px;
+}
+
+.dc-folder-bar trough {
+    min-height: 4px;
+    border-radius: 999px;
+    background-color: alpha(@window_fg_color, 0.12);
+}
+
+.dc-folder-bar progress {
+    min-height: 4px;
+    border-radius: 999px;
+}
+
+.dc-folder-bar-exact progress {
+    background-color: #f66151;
+}
+
+.dc-folder-bar-media progress {
+    background-color: #f5c211;
+}
+
+.dc-folder-bar-unique progress {
+    background-color: #33d17a;
+}
+
+.dc-folder-summary {
+    background-color: @card_bg_color;
+    border-radius: 10px;
+    border: 1px solid alpha(@window_fg_color, 0.10);
+    padding: 6px 12px;
+}
 "#;
 
 pub fn ensure_css_loaded() {

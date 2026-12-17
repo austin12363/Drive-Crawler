@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -10,8 +11,8 @@ use crate::config::{get_default_db_path, AppSettings};
 use crate::media_parser::normalize_title;
 use crate::models::{
     CategoryBreakdown, DriveRecord, DuplicateGroup, EpisodeEntry, FileRecord, FileStatus,
-    FileWithStatus, FolderRecord, MatchEntry, MatchKind, MediaInfo, MountedDrive, MovieSummary,
-    SeasonSummary, SeriesSummary, StorageStats,
+    FileWithStatus, FolderRecord, FolderSummary, MatchEntry, MatchKind, MediaInfo, MountedDrive,
+    MovieSummary, SeasonSummary, SeriesSummary, StorageStats,
 };
 
 const SCHEMA_VERSION: &str = "3";
@@ -186,10 +187,44 @@ fn fts_query_string(raw: &str) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct FolderDupStats {
+    dup_count: u64,
+    exact_dup_count: u64,
+    media_dup_count: u64,
+    dup_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DupIndexKey {
+    version: u64,
+    case_sensitive: bool,
+    ignore_empty: bool,
+    include_within_drive: bool,
+}
+
+struct CatalogDupIndex {
+    key: DupIndexKey,
+    file_status: HashMap<i64, (FileStatus, Vec<String>)>,
+    folder_stats: HashMap<(i64, String), FolderDupStats>,
+}
+
+struct ScanRow {
+    id: i64,
+    drive_id: i64,
+    parent_dir: String,
+    name: String,
+    name_lower: String,
+    size_bytes: u64,
+    media_key: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct CatalogDB {
     pub db_path: PathBuf,
     conn: Arc<Mutex<Connection>>,
+    catalog_version: Arc<AtomicU64>,
+    dup_cache: Arc<Mutex<Option<Arc<CatalogDupIndex>>>>,
 }
 
 impl CatalogDB {
@@ -217,7 +252,16 @@ impl CatalogDB {
         Ok(Self {
             db_path: path,
             conn: Arc::new(Mutex::new(conn)),
+            catalog_version: Arc::new(AtomicU64::new(1)),
+            dup_cache: Arc::new(Mutex::new(None)),
         })
+    }
+
+    fn invalidate_dup_cache(&self) {
+        self.catalog_version.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.dup_cache.lock() {
+            *guard = None;
+        }
     }
 
     pub fn get_settings(&self) -> AppSettings {
@@ -287,6 +331,7 @@ impl CatalogDB {
             stmt.execute(params!["rclone_transfers", xfers_str])?;
         }
         tx.commit()?;
+        self.invalidate_dup_cache();
         Ok(())
     }
 
@@ -453,6 +498,9 @@ impl CatalogDB {
         tx.execute("DELETE FROM files WHERE drive_id = ?1", params![drive_id])?;
         let deleted = tx.execute("DELETE FROM drives WHERE id = ?1", params![drive_id])?;
         tx.commit()?;
+        if deleted > 0 {
+            self.invalidate_dup_cache();
+        }
         Ok(deleted > 0)
     }
 
@@ -644,12 +692,189 @@ impl CatalogDB {
             row_to_drive,
         )?;
         tx.commit()?;
+        self.invalidate_dup_cache();
         Ok(saved)
     }
 
     // ------------------------------------------------------------------
     // Folders & File Browser Queries
     // ------------------------------------------------------------------
+
+    fn get_or_build_dup_index(
+        &self,
+        case_sensitive: bool,
+        ignore_empty: bool,
+        include_within_drive: bool,
+    ) -> Arc<CatalogDupIndex> {
+        let version = self.catalog_version.load(Ordering::SeqCst);
+        let want_key = DupIndexKey {
+            version,
+            case_sensitive,
+            ignore_empty,
+            include_within_drive,
+        };
+        if let Ok(guard) = self.dup_cache.lock() {
+            if let Some(ref cached) = *guard {
+                if cached.key == want_key {
+                    return Arc::clone(cached);
+                }
+            }
+        }
+
+        let (drive_labels, rows) = {
+            let conn = self.conn.lock().unwrap();
+            let mut d_labels: HashMap<i64, String> = HashMap::new();
+            if let Ok(mut stmt) = conn.prepare("SELECT id, label FROM drives") {
+                if let Ok(mapped) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (did, lbl) in mapped.flatten() {
+                        d_labels.insert(did, lbl);
+                    }
+                }
+            }
+
+            let mut scan_rows: Vec<ScanRow> = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, drive_id, parent_dir, name, name_lower, size_bytes, media_key
+                 FROM files",
+            ) {
+                if let Ok(mapped) = stmt.query_map([], |r| {
+                    Ok(ScanRow {
+                        id: r.get(0)?,
+                        drive_id: r.get(1)?,
+                        parent_dir: r.get(2)?,
+                        name: r.get(3)?,
+                        name_lower: r.get(4)?,
+                        size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                        media_key: r.get(6)?,
+                    })
+                }) {
+                    scan_rows.extend(mapped.flatten());
+                }
+            }
+            (d_labels, scan_rows)
+        };
+
+        let mut exact_groups: HashMap<(&str, u64), Vec<usize>> = HashMap::new();
+        let mut media_groups: HashMap<&str, Vec<usize>> = HashMap::new();
+
+        for (idx, row) in rows.iter().enumerate() {
+            if !ignore_empty || row.size_bytes > 0 {
+                let kname = if case_sensitive {
+                    row.name.as_str()
+                } else {
+                    row.name_lower.as_str()
+                };
+                exact_groups.entry((kname, row.size_bytes)).or_default().push(idx);
+            }
+            if let Some(ref mk) = row.media_key {
+                if !mk.is_empty() {
+                    media_groups.entry(mk.as_str()).or_default().push(idx);
+                }
+            }
+        }
+
+        let mut exact_matches: HashMap<i64, BTreeSet<String>> = HashMap::new();
+        let mut media_matches: HashMap<i64, BTreeSet<String>> = HashMap::new();
+
+        for group in exact_groups.values() {
+            Self::populate_group_matches(
+                &rows,
+                &drive_labels,
+                group,
+                include_within_drive,
+                &mut exact_matches,
+            );
+        }
+        for group in media_groups.values() {
+            Self::populate_group_matches(
+                &rows,
+                &drive_labels,
+                group,
+                include_within_drive,
+                &mut media_matches,
+            );
+        }
+
+        let mut file_status: HashMap<i64, (FileStatus, Vec<String>)> = HashMap::new();
+        let mut folder_stats: HashMap<(i64, String), FolderDupStats> = HashMap::new();
+
+        for row in &rows {
+            let ex = exact_matches.remove(&row.id);
+            let md = media_matches.remove(&row.id);
+            let (status, matched_set) = match (ex, md) {
+                (Some(mut es), Some(ms)) => {
+                    es.extend(ms);
+                    (FileStatus::Exact, es)
+                }
+                (Some(es), None) => (FileStatus::Exact, es),
+                (None, Some(ms)) => (FileStatus::Media, ms),
+                (None, None) => continue,
+            };
+
+            let drives: Vec<String> = matched_set.into_iter().collect();
+            file_status.insert(row.id, (status, drives));
+
+            for anc in ancestor_dirs(&row.parent_dir) {
+                let st = folder_stats.entry((row.drive_id, anc)).or_default();
+                st.dup_count += 1;
+                st.dup_bytes += row.size_bytes;
+                if status == FileStatus::Exact {
+                    st.exact_dup_count += 1;
+                } else {
+                    st.media_dup_count += 1;
+                }
+            }
+        }
+
+        let built = Arc::new(CatalogDupIndex {
+            key: want_key,
+            file_status,
+            folder_stats,
+        });
+        if self.catalog_version.load(Ordering::SeqCst) == version {
+            if let Ok(mut guard) = self.dup_cache.lock() {
+                *guard = Some(Arc::clone(&built));
+            }
+        }
+        built
+    }
+
+    fn populate_group_matches(
+        rows: &[ScanRow],
+        drive_labels: &HashMap<i64, String>,
+        group: &[usize],
+        include_within_drive: bool,
+        out: &mut HashMap<i64, BTreeSet<String>>,
+    ) {
+        if group.len() < 2 {
+            return;
+        }
+        let mut drive_counts: HashMap<i64, usize> = HashMap::new();
+        for &idx in group {
+            *drive_counts.entry(rows[idx].drive_id).or_insert(0) += 1;
+        }
+        if !include_within_drive && drive_counts.len() < 2 {
+            return;
+        }
+        for &idx in group {
+            let my_did = rows[idx].drive_id;
+            let entry = out.entry(rows[idx].id).or_default();
+            for (&other_did, &cnt) in &drive_counts {
+                let matches_other = if other_did != my_did {
+                    true
+                } else {
+                    include_within_drive && cnt >= 2
+                };
+                if matches_other {
+                    if let Some(lbl) = drive_labels.get(&other_did) {
+                        entry.insert(lbl.clone());
+                    }
+                }
+            }
+        }
+    }
 
     pub fn get_child_folders(
         &self,
@@ -659,6 +884,11 @@ impl CatalogDB {
         ignore_empty: bool,
         include_within_drive: bool,
     ) -> Vec<FolderRecord> {
+        let dup_idx = self.get_or_build_dup_index(
+            case_sensitive,
+            ignore_empty,
+            include_within_drive,
+        );
         let mut folders: Vec<FolderRecord> = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = match conn.prepare(
@@ -681,6 +911,9 @@ impl CatalogDB {
                     total_file_count: r.get::<_, i64>(5)?.max(0) as u64,
                     total_bytes: r.get::<_, i64>(6)?.max(0) as u64,
                     dup_count: 0,
+                    exact_dup_count: 0,
+                    media_dup_count: 0,
+                    dup_bytes: 0,
                 })
             }) else {
                 return Vec::new();
@@ -688,80 +921,89 @@ impl CatalogDB {
             rows.flatten().collect()
         };
 
-        if folders.is_empty() {
-            return folders;
-        }
-
-        let dup_paths = self.get_duplicate_parent_dirs_for_drive(
-            drive_id,
-            case_sensitive,
-            ignore_empty,
-            include_within_drive,
-        );
         for folder in &mut folders {
-            let prefix = format!("{}/", folder.rel_path);
-            let mut count = 0u64;
-            for (p_dir, c) in &dup_paths {
-                if p_dir == &folder.rel_path || p_dir.starts_with(&prefix) {
-                    count += *c;
-                }
+            if let Some(st) = dup_idx.folder_stats.get(&(drive_id, folder.rel_path.clone())) {
+                folder.dup_count = st.dup_count;
+                folder.exact_dup_count = st.exact_dup_count;
+                folder.media_dup_count = st.media_dup_count;
+                folder.dup_bytes = st.dup_bytes;
             }
-            folder.dup_count = count;
         }
         folders
     }
 
-    fn get_duplicate_parent_dirs_for_drive(
+    pub fn get_folder_summary(
         &self,
-        drive_id: i64,
+        drive_id: Option<i64>,
+        rel_path: &str,
         case_sensitive: bool,
         ignore_empty: bool,
         include_within_drive: bool,
-    ) -> HashMap<String, u64> {
-        let name_col = if case_sensitive { "f.name" } else { "f.name_lower" };
-        let other_name_col = if case_sensitive { "o.name" } else { "o.name_lower" };
-        let empty_clause = if ignore_empty { "AND f.size_bytes > 0" } else { "" };
-        let other_clause = if include_within_drive {
-            ""
-        } else {
-            "AND o.drive_id != f.drive_id"
-        };
-        let other_self = if include_within_drive {
-            "AND o.id != f.id"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "SELECT f.parent_dir, COUNT(*) AS cnt
-             FROM files f
-             WHERE f.drive_id = ?1
-               AND (
-                 (1=1 {empty_clause} AND EXISTS (
-                     SELECT 1 FROM files o
-                     WHERE {other_name_col} = {name_col}
-                       AND o.size_bytes = f.size_bytes
-                       {other_clause} {other_self}
-                 ))
-                 OR (f.media_key IS NOT NULL AND EXISTS (
-                     SELECT 1 FROM files o
-                     WHERE o.media_key = f.media_key
-                       {other_clause} {other_self}
-                 ))
-               )
-             GROUP BY f.parent_dir"
+    ) -> FolderSummary {
+        let dup_idx = self.get_or_build_dup_index(
+            case_sensitive,
+            ignore_empty,
+            include_within_drive,
         );
-        let conn = self.conn.lock().unwrap();
-        let mut out = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map(params![drive_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
-            }) {
-                for (p, c) in rows.flatten() {
-                    out.insert(p, c);
+        if let Some(did) = drive_id {
+            let (total_files, total_bytes): (u64, u64) = {
+                let conn = self.conn.lock().unwrap();
+                conn.query_row(
+                    "SELECT total_file_count, total_bytes FROM folders WHERE drive_id = ?1 AND rel_path = ?2",
+                    params![did, rel_path],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?.max(0) as u64,
+                            r.get::<_, i64>(1)?.max(0) as u64,
+                        ))
+                    },
+                )
+                .unwrap_or((0, 0))
+            };
+            let st = dup_idx
+                .folder_stats
+                .get(&(did, rel_path.to_string()))
+                .copied()
+                .unwrap_or_default();
+            FolderSummary {
+                total_files,
+                total_bytes,
+                dup_count: st.dup_count,
+                exact_dup_count: st.exact_dup_count,
+                media_dup_count: st.media_dup_count,
+                dup_bytes: st.dup_bytes,
+            }
+        } else {
+            let drive_rows: Vec<(i64, u64, u64)> = {
+                let conn = self.conn.lock().unwrap();
+                let mut stmt = match conn.prepare("SELECT id, file_count, total_file_bytes FROM drives") {
+                    Ok(s) => s,
+                    Err(_) => return FolderSummary::default(),
+                };
+                let Ok(mapped) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                    ))
+                }) else {
+                    return FolderSummary::default();
+                };
+                mapped.flatten().collect()
+            };
+            let mut summary = FolderSummary::default();
+            for (did, fc, tb) in drive_rows {
+                summary.total_files += fc;
+                summary.total_bytes += tb;
+                if let Some(st) = dup_idx.folder_stats.get(&(did, String::new())) {
+                    summary.dup_count += st.dup_count;
+                    summary.exact_dup_count += st.exact_dup_count;
+                    summary.media_dup_count += st.media_dup_count;
+                    summary.dup_bytes += st.dup_bytes;
                 }
             }
+            summary
         }
-        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -781,14 +1023,11 @@ impl CatalogDB {
         limit: usize,
         offset: usize,
     ) -> Vec<FileWithStatus> {
-        let name_col = if case_sensitive { "f.name" } else { "f.name_lower" };
-        let other_name_col = if case_sensitive { "o.name" } else { "o.name_lower" };
-        let other_cmp = if include_within_drive {
-            "o.id != f.id"
-        } else {
-            "o.drive_id != f.drive_id"
-        };
-        let empty_cond = if ignore_empty { "f.size_bytes > 0" } else { "1=1" };
+        let dup_idx = self.get_or_build_dup_index(
+            case_sensitive,
+            ignore_empty,
+            include_within_drive,
+        );
 
         let mut where_clauses: Vec<String> = Vec::new();
         let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
@@ -801,9 +1040,13 @@ impl CatalogDB {
         if let Some(pdir) = parent_dir {
             if !pdir.is_empty() {
                 if recursive {
-                    where_clauses.push("(f.parent_dir = ? OR f.parent_dir LIKE ?)".to_string());
+                    // Use B-tree index range scan ('/' = 0x2F, '0' = 0x30) instead of LIKE ?
+                    where_clauses.push(
+                        "(f.parent_dir = ? OR (f.parent_dir >= ? AND f.parent_dir < ?))".to_string(),
+                    );
                     params_vec.push(pdir.to_string().into());
-                    params_vec.push(format!("{pdir}/%").into());
+                    params_vec.push(format!("{pdir}/").into());
+                    params_vec.push(format!("{pdir}0").into());
                 } else {
                     where_clauses.push("f.parent_dir = ?".to_string());
                     params_vec.push(pdir.to_string().into());
@@ -839,30 +1082,6 @@ impl CatalogDB {
             params_vec.push(mt.to_string().into());
         }
 
-        let exact_exists = format!(
-            "({empty_cond} AND EXISTS (
-                SELECT 1 FROM files o
-                WHERE {other_name_col} = {name_col}
-                  AND o.size_bytes = f.size_bytes
-                  AND {other_cmp}
-            ))"
-        );
-        let media_exists = format!(
-            "(f.media_key IS NOT NULL AND EXISTS (
-                SELECT 1 FROM files o
-                WHERE o.media_key = f.media_key
-                  AND {other_cmp}
-            ))"
-        );
-
-        match dup_filter {
-            "exact" => where_clauses.push(exact_exists.clone()),
-            "media" => where_clauses.push(format!("(NOT {exact_exists} AND {media_exists})")),
-            "dupes" => where_clauses.push(format!("({exact_exists} OR {media_exists})")),
-            "unique" => where_clauses.push(format!("(NOT {exact_exists} AND NOT {media_exists})")),
-            _ => {}
-        }
-
         let where_sql = if where_clauses.is_empty() {
             String::new()
         } else {
@@ -878,167 +1097,79 @@ impl CatalogDB {
         };
         let order_dir = if sort_desc { "DESC" } else { "ASC" };
 
+        let filter_in_rust = matches!(dup_filter, "exact" | "media" | "dupes" | "unique");
+        let limit_clause = if filter_in_rust {
+            ""
+        } else {
+            params_vec.push((limit as i64).into());
+            params_vec.push((offset as i64).into());
+            "LIMIT ? OFFSET ?"
+        };
+
         let sql = format!(
-            "SELECT f.*, d.label AS drive_label,
-                    CASE WHEN {exact_exists} THEN 1 ELSE 0 END AS is_exact,
-                    CASE WHEN {media_exists} THEN 1 ELSE 0 END AS is_media
+            "SELECT f.*, d.label AS drive_label
              FROM files f
              JOIN drives d ON d.id = f.drive_id
              {where_sql}
              ORDER BY {order_col} {order_dir}, f.id ASC
-             LIMIT ? OFFSET ?"
+             {limit_clause}"
         );
-        params_vec.push((limit as i64).into());
-        params_vec.push((offset as i64).into());
 
         let conn = self.conn.lock().unwrap();
         let mut stmt = match conn.prepare(&sql) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let mut raw_rows: Vec<(FileRecord, bool, bool)> = Vec::new();
-        if let Ok(mapped) = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
-            let frec = row_to_file(r)?;
-            let is_exact = r.get::<_, i64>("is_exact")? != 0;
-            let is_media = r.get::<_, i64>("is_media")? != 0;
-            Ok((frec, is_exact, is_media))
-        }) {
-            for item in mapped.flatten() {
-                raw_rows.push(item);
-            }
-        }
-        if raw_rows.is_empty() {
-            return Vec::new();
-        }
 
-        let mut exact_keys: HashSet<(String, u64)> = HashSet::new();
-        let mut media_keys: HashSet<String> = HashSet::new();
-        for (frec, is_exact, is_media) in &raw_rows {
-            if *is_exact {
-                let kname = if case_sensitive {
-                    frec.name.clone()
-                } else {
-                    frec.name.to_lowercase()
-                };
-                exact_keys.insert((kname, frec.size_bytes));
-            }
-            if *is_media {
-                if let Some(ref mk) = frec.media.media_key {
-                    media_keys.insert(mk.clone());
-                }
-            }
-        }
+        let mut results: Vec<FileWithStatus> = Vec::with_capacity(limit.min(2048));
+        let mut skipped: usize = 0;
 
-        let mut exact_map: HashMap<(String, u64), Vec<(i64, String)>> = HashMap::new();
-        let mut media_map: HashMap<String, Vec<(i64, String)>> = HashMap::new();
-
-        if !exact_keys.is_empty() {
-            let sizes: Vec<i64> = exact_keys
-                .iter()
-                .map(|(_, s)| *s as i64)
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            let col = if case_sensitive { "f.name" } else { "f.name_lower" };
-            for chunk in sizes.chunks(400) {
-                let ph = vec!["?"; chunk.len()].join(",");
-                let q = format!(
-                    "SELECT {col} AS kname, f.size_bytes, f.drive_id, d.label AS drive_label
-                     FROM files f JOIN drives d ON d.id = f.drive_id
-                     WHERE f.size_bytes IN ({ph})"
-                );
-                let vals: Vec<rusqlite::types::Value> = chunk.iter().map(|s| (*s).into()).collect();
-                if let Ok(mut s) = conn.prepare(&q) {
-                    if let Ok(rows) = s.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)?.max(0) as u64,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    }) {
-                        for (kn, sz, did, dlab) in rows.flatten() {
-                            let key = (kn, sz);
-                            if exact_keys.contains(&key) {
-                                exact_map.entry(key).or_default().push((did, dlab));
-                            }
+        if let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(params_vec.iter())) {
+            while let Ok(Some(r)) = rows.next() {
+                if filter_in_rust {
+                    let Ok(fid) = r.get::<_, i64>("id") else {
+                        continue;
+                    };
+                    let entry = dup_idx.file_status.get(&fid);
+                    let status = entry.map(|(s, _)| *s).unwrap_or(FileStatus::Unique);
+                    let keep = match dup_filter {
+                        "exact" => status == FileStatus::Exact,
+                        "media" => status == FileStatus::Media,
+                        "dupes" => status == FileStatus::Exact || status == FileStatus::Media,
+                        "unique" => status == FileStatus::Unique,
+                        _ => true,
+                    };
+                    if !keep {
+                        continue;
+                    }
+                    if skipped < offset {
+                        skipped += 1;
+                        continue;
+                    }
+                    if let Ok(frec) = row_to_file(r) {
+                        let matched_drives = entry.map(|(_, d)| d.clone()).unwrap_or_default();
+                        results.push(FileWithStatus {
+                            file: frec,
+                            status,
+                            matched_drives,
+                        });
+                        if results.len() >= limit {
+                            break;
                         }
                     }
+                } else if let Ok(frec) = row_to_file(r) {
+                    let (status, matched_drives) = frec
+                        .id
+                        .and_then(|fid| dup_idx.file_status.get(&fid))
+                        .map(|(s, d)| (*s, d.clone()))
+                        .unwrap_or((FileStatus::Unique, Vec::new()));
+                    results.push(FileWithStatus {
+                        file: frec,
+                        status,
+                        matched_drives,
+                    });
                 }
             }
-        }
-
-        if !media_keys.is_empty() {
-            let mk_list: Vec<String> = media_keys.into_iter().collect();
-            for chunk in mk_list.chunks(400) {
-                let ph = vec!["?"; chunk.len()].join(",");
-                let q = format!(
-                    "SELECT f.media_key, f.drive_id, d.label AS drive_label
-                     FROM files f JOIN drives d ON d.id = f.drive_id
-                     WHERE f.media_key IN ({ph})"
-                );
-                let vals: Vec<rusqlite::types::Value> =
-                    chunk.iter().map(|m| m.clone().into()).collect();
-                if let Ok(mut s) = conn.prepare(&q) {
-                    if let Ok(rows) = s.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    }) {
-                        for (mk, did, dlab) in rows.flatten() {
-                            media_map.entry(mk).or_default().push((did, dlab));
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut results = Vec::with_capacity(raw_rows.len());
-        for (frec, is_exact, is_media) in raw_rows {
-            let status = if is_exact {
-                FileStatus::Exact
-            } else if is_media {
-                FileStatus::Media
-            } else {
-                FileStatus::Unique
-            };
-
-            let mut matched_drives: Vec<String> = Vec::new();
-            if status == FileStatus::Exact || status == FileStatus::Media {
-                let kname = if case_sensitive {
-                    frec.name.clone()
-                } else {
-                    frec.name.to_lowercase()
-                };
-                if let Some(hits) = exact_map.get(&(kname, frec.size_bytes)) {
-                    for (did, dlab) in hits {
-                        if (include_within_drive || Some(*did) != frec.drive_id)
-                            && !matched_drives.contains(dlab)
-                        {
-                            matched_drives.push(dlab.clone());
-                        }
-                    }
-                }
-                if let Some(ref mk) = frec.media.media_key {
-                    if let Some(hits) = media_map.get(mk) {
-                        for (did, dlab) in hits {
-                            if (include_within_drive || Some(*did) != frec.drive_id)
-                                && !matched_drives.contains(dlab)
-                            {
-                                matched_drives.push(dlab.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            results.push(FileWithStatus {
-                file: frec,
-                status,
-                matched_drives,
-            });
         }
         results
     }
@@ -1793,6 +1924,7 @@ impl CatalogDB {
             params![drive_id],
         )?;
         tx.commit()?;
+        self.invalidate_dup_cache();
         Ok(true)
     }
 
@@ -1884,6 +2016,7 @@ impl CatalogDB {
             row_to_file,
         )?;
         tx.commit()?;
+        self.invalidate_dup_cache();
         Ok(saved)
     }
 }
